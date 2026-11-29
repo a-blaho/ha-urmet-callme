@@ -26,6 +26,8 @@ interface Config {
   video2voiceAudio: boolean; // 2Voice camera: open the station's audio on every call (switch re-dials)
   door2voiceKeepaliveMs: number; // 2Voice: hold the call open this long for instant door-then-gate (0 = off)
   door2voicePrewarmHoldMs: number; // 2Voice: how long a "ready" (pre-warm) press keeps the call open
+  localDoorOpenIp?: string; // hybrid local open: send open_door_req straight to this LAN IP (opt-in)
+  localDoorOpenPort: number; // port for localDoorOpenIp (default 5060)
   announceOpenAudio: boolean; // 2Voice announcements: send the open-audio digit ('4') before the clip
   announceTtsEngine?: string; // TTS entity for spoken announcements (empty = the first one HA has)
   announceTtsLanguage?: string;
@@ -93,6 +95,9 @@ async function loadConfig(): Promise<Config> {
     door2voiceKeepaliveMs: Number(o.door_open_2voice_keepalive ?? 4) * 1000,
     door2voicePrewarmHoldMs:
       Number(o.door_open_2voice_prewarm_hold ?? 15) * 1000,
+    localDoorOpenIp:
+      (o.local_door_open_ip || process.env.LOCAL_DOOR_OPEN_IP || "").trim() || undefined,
+    localDoorOpenPort: Number(o.local_door_open_port ?? process.env.LOCAL_DOOR_OPEN_PORT ?? 5060),
     announceOpenAudio: o.announce_open_audio ?? process.env.ANNOUNCE_OPEN_AUDIO !== "false",
     announceTtsEngine: (o.announce_tts_engine || process.env.ANNOUNCE_TTS_ENGINE || "").trim() || undefined,
     announceTtsLanguage: (o.announce_tts_language || process.env.ANNOUNCE_TTS_LANGUAGE || "").trim() || undefined,
@@ -190,6 +195,14 @@ async function main() {
       }
       const found = await callme.listDoors(place.id);
       doors.push(...found);
+      if (cfg.localDoorOpenIp) {
+        place.localIp = cfg.localDoorOpenIp;
+        place.localPort = cfg.localDoorOpenPort;
+        log.info(
+          `2Voice place ${place.id} (${place.name}): local door-open enabled, LAN ` +
+            `${place.localIp}:${place.localPort} (falls back to cloud on failure)`,
+        );
+      }
       log.info(
         `2Voice place ${place.id} (${place.name}), firmware ${fw}: ${found.length} entrance(s) ` +
           "opened by message: " +

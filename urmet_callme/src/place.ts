@@ -80,6 +80,10 @@ export class Place {
   // True for that synthesized place. Its station (OUTGOING) account is the device's MAC-shaped SIP
   // name, recovered from the registrar's binding census (or restored from disk).
   synthesized = false;
+  // Hybrid local door-open (opt-in, set from config - never from cloud data): when present,
+  // open_door_req goes straight to this LAN address instead of through the cloud. See ipercom.ts.
+  localIp?: string;
+  localPort?: number;
   constructor(
     d: PlaceData,
     public realm: string,

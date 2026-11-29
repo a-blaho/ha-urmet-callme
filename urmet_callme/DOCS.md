@@ -195,6 +195,18 @@ log says what it found (`2Voice place … entrance(s) opened by message`) or why
 path, but it is untested on real 1760 hardware so far: if a listed entrance does not open, please
 report it with a `log_level: debug` log.
 
+**Local (LAN) door-open, no cloud (opt-in, 1760 stations).** By default every open goes through the
+Urmet cloud, same as the app. If you set `local_door_open_ip` to your station's LAN address, e.g.
+`192.168.0.50` (and, rarely, `local_door_open_port` - default `5060`), the add-on sends that same
+door/gate message **directly to the station** instead, cutting out cloud round-trip latency; if the
+local send fails for any reason (station unreachable, wrong IP, timeout) it falls back to the cloud
+path for that press, so a misconfigured IP degrades gracefully rather than breaking the button. Find
+your station's IP from your router's DHCP client list (look for the Urmet/intercom device name) or
+your network scanner of choice. This only applies
+to a 1760 station whose firmware already supports entrances-by-name (above) - older firmware keeps
+using in-call tones, which this option does nothing for. Confirmed on real 1760/16 hardware
+(fw 1.6.0-4).
+
 **"… ready" (pre-warm) button.** The very first press after a while is slower (~5 s), because placing
 the call to the entrance takes a couple of seconds before the open tone can be sent; presses on an
 already-open call are near-instant. Each 2Voice place therefore also gets a **"… ready"** button that
@@ -302,6 +314,8 @@ on **Show unused optional configuration options** to set one.
 | `video_2voice_audio`                           | 2Voice: open the station's sound on every camera call, for the entrance sound; "next camera" then re-dials (default `false`)                   |
 | `door_open_2voice_keepalive`                   | 2Voice: seconds to keep the call open after an unlock so a follow-up (e.g. door → gate) is instant (default `4`; `0` = a fresh call per press) |
 | `door_open_2voice_prewarm_hold`                | 2Voice: seconds a **"… ready"** (pre-warm) button press keeps the call open, so a following door/gate press is instant (default `15`)          |
+| `local_door_open_ip`                           | 2Voice: send door/gate opens straight to this station LAN IP instead of the cloud, with cloud fallback (opt-in; default: cloud only)           |
+| `local_door_open_port`                         | Port for `local_door_open_ip` (default `5060`)                                                                                                  |
 | `announce_tts_engine`                          | Announcements: TTS entity for spoken messages, e.g. `tts.piper` (default: the first one Home Assistant has)                                    |
 | `announce_tts_language`                        | Announcements: language code for spoken messages (default: the engine's)                                                                       |
 | `announce_open_audio`                          | 2Voice announcements: send the "open audio" tone (`4`) before the clip, as the app does (default `true`)                                       |

@@ -8,6 +8,7 @@
 // gateway only for Ipercom (`CallMeCommand.Kind.getDestination`) - after `get_fw_upgrade_status_req`
 // tells the firmware version (place.ts twoVoiceDoorRequests).
 import { logger } from "./logger.js";
+import { sendLocalMessage } from "./localSip.js";
 import { Place } from "./place.js";
 import { buildBody, randId } from "./query.js";
 import { SipClient } from "./sipClient.js";
@@ -71,10 +72,12 @@ export function parseDoors(reply: any, placeId: string): Door[] {
 export class IpercomGateway {
   private gateways = new Map<string, string>(); // placeId -> resolved gateway URI (no TTL)
 
-  /** `sip` / `responseUri` are getters because CallMe replaces its SipClient on every reconnect. */
+  /** `sip` / `responseUri` are getters because CallMe replaces its SipClient on every reconnect.
+   *  `localSender` is swappable (tests only) for `sendLocalMessage`'s raw TCP connection. */
   constructor(
     private sip: () => SipClient,
     private responseUri: () => string,
+    private localSender = sendLocalMessage,
   ) {}
 
   private async query(
@@ -204,14 +207,57 @@ export class IpercomGateway {
     return status;
   }
 
-  /** Open a door/gate. Retries once with a fresh gateway (Ipercom; a 2Voice station has no gateway
-   *  to re-resolve, so it gets one plain retry). */
+  /** Hybrid local open: send open_door_req straight to the station's configured LAN IP instead of
+   *  through the cloud (place.localIp, opt-in - see place.ts). Only meaningful for 2Voice places,
+   *  which speak this request directly to their OUTGOING account; an Ipercom place always has a
+   *  separate gateway to resolve, so it never gets a localIp (see index.ts wiring). Resolves with
+   *  the SIP status on success (a 2xx IS the confirmation here - see localSip.ts); throws otherwise. */
+  private async openLocal(
+    doorId: number,
+    doorType: "door" | "gate",
+    place: Place,
+  ): Promise<number> {
+    const body = buildBody({
+      typeReq: "open_door_req",
+      channel: place.channel,
+      responseUri: this.responseUri(),
+      tokenPassword: place.incomingPw,
+      extra: { door_id: doorId, door_type: doorType },
+    });
+    const status = await this.localSender(
+      place.localIp!,
+      place.localPort || 5060,
+      this.responseUri(),
+      place.outgoingUri,
+      body,
+    );
+    if (status < 200 || status >= 300) throw new Error(`local open: SIP status ${status}`);
+    return status;
+  }
+
+  /** Open a door/gate. Tries the configured LAN IP first when set (falling back to the cloud path
+   *  on any failure - unreachable device, timeout, stale firmware). Retries the cloud path once with
+   *  a fresh gateway (Ipercom; a 2Voice station has no gateway to re-resolve, so it gets one plain
+   *  retry). */
   async open(
     doorId: number,
     doorType: "door" | "gate",
     place: Place,
     retry = true,
   ): Promise<any> {
+    if (place.localIp) {
+      try {
+        const status = await this.openLocal(doorId, doorType, place);
+        log.info(
+          `opened ${doorType} door_id=${doorId} on place ${place.id} via LAN ${place.localIp}:${place.localPort || 5060} (status ${status})`,
+        );
+        return { result: 0, local: true };
+      } catch (e) {
+        log.warn(
+          `place ${place.id}: local open_door_req to ${place.localIp} failed (${(e as Error).message}); falling back to cloud`,
+        );
+      }
+    }
     let gw = await this.doorTarget(place);
     let reply: any;
     try {
