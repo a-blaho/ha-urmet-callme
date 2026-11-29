@@ -1,7 +1,26 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseDoors } from "./ipercom.js";
-import { compareVersions, familyOf, twoVoiceDoorRequests, twoVoiceGroupOf } from "./place.js";
+import { IpercomGateway, parseDoors } from "./ipercom.js";
+import { compareVersions, familyOf, Place, twoVoiceDoorRequests, twoVoiceGroupOf } from "./place.js";
+import type { SipClient } from "./sipClient.js";
+
+function makePlace(overrides: Partial<Place> = {}): Place {
+  const p = new Place(
+    {
+      channel_number: "1",
+      channel_id: "chan1",
+      credentials: "pw123",
+      out_credentials_username: "out1",
+      uid_type: "1760/16",
+    },
+    "sip.urmet.com",
+  );
+  return Object.assign(p, overrides);
+}
+
+function fakeSip(sendCallme: SipClient["sendCallme"]): () => SipClient {
+  return () => ({ sendCallme }) as unknown as SipClient;
+}
 
 test("compareVersions compares like the app: numbers split on any non-digit", () => {
   assert.equal(compareVersions("1.5.0-13", "1.5.0-13"), 0);
@@ -65,4 +84,82 @@ test("parseDoors accepts an object inner response and skips other item types", (
 test("parseDoors returns [] on an empty or shapeless reply", () => {
   assert.deepEqual(parseDoors({ result: 0 }, "p"), []);
   assert.deepEqual(parseDoors(undefined, "p"), []);
+});
+
+test("open() sends straight to place.localIp and never touches the cloud when it succeeds", async () => {
+  let localCalls = 0;
+  let cloudCalls = 0;
+  const gw = new IpercomGateway(
+    fakeSip(async () => {
+      cloudCalls++;
+      return { status: 200, reply: { result: 0 } };
+    }),
+    () => "sip:instance@sip.urmet.com",
+    async (host, port, from, to, body: any) => {
+      localCalls++;
+      assert.equal(host, "192.168.0.50");
+      assert.equal(port, 5060);
+      assert.equal(from, "sip:instance@sip.urmet.com");
+      assert.equal(to, "sip:out1@sip.urmet.com");
+      assert.equal(body.type, "open_door_req");
+      assert.equal(body.door_type, "gate");
+      assert.equal(body.door_id, 0);
+      return 200;
+    },
+  );
+  const reply = await gw.open(0, "gate", makePlace({ localIp: "192.168.0.50" }));
+  assert.equal(localCalls, 1);
+  assert.equal(cloudCalls, 0);
+  assert.deepEqual(reply, { result: 0, local: true });
+});
+
+test("open() falls back to the cloud path when the local send fails", async () => {
+  let cloudCalls = 0;
+  const gw = new IpercomGateway(
+    fakeSip(async () => {
+      cloudCalls++;
+      return { status: 200, reply: { result: 0 } };
+    }),
+    () => "sip:instance@sip.urmet.com",
+    async () => {
+      throw new Error("ECONNREFUSED");
+    },
+  );
+  const reply = await gw.open(0, "gate", makePlace({ localIp: "192.168.0.50" }));
+  assert.equal(cloudCalls, 1);
+  assert.equal(reply.result, 0);
+});
+
+test("open() falls back to the cloud path when the device answers a non-2xx locally", async () => {
+  let cloudCalls = 0;
+  const gw = new IpercomGateway(
+    fakeSip(async () => {
+      cloudCalls++;
+      return { status: 200, reply: { result: 0 } };
+    }),
+    () => "sip:instance@sip.urmet.com",
+    async () => 403,
+  );
+  const reply = await gw.open(0, "gate", makePlace({ localIp: "192.168.0.50" }));
+  assert.equal(cloudCalls, 1);
+  assert.equal(reply.result, 0);
+});
+
+test("open() uses the cloud path directly when no localIp is configured (unchanged default)", async () => {
+  let localCalls = 0;
+  let cloudCalls = 0;
+  const gw = new IpercomGateway(
+    fakeSip(async () => {
+      cloudCalls++;
+      return { status: 200, reply: { result: 0 } };
+    }),
+    () => "sip:instance@sip.urmet.com",
+    async () => {
+      localCalls++;
+      return 200;
+    },
+  );
+  await gw.open(0, "door", makePlace());
+  assert.equal(localCalls, 0);
+  assert.equal(cloudCalls, 1);
 });

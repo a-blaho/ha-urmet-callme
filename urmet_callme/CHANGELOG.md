@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.6.0
+
+- **2Voice: local (LAN) door-open, opt-in, cloud fallback.** Set `local_door_open_ip` (and, rarely,
+  `local_door_open_port`, default `5060`) to send door/gate opens on a 1760 station directly to its
+  LAN address instead of through the Urmet cloud, cutting cloud round-trip latency. Any local-send
+  failure (unreachable, timeout, wrong IP) falls back to the existing cloud path for that press.
+  Default is unchanged (cloud only). Confirmed on real 1760/16 hardware (fw 1.6.0-4). Only applies to
+  stations that already support entrances-by-name (firmware 1.5.0-13 / 5.0.0-4, see 1.4.0 below).
+
 ## 1.5.0
 
 - **Doorbell: which panel rang.** The `ring` event now carries `caller_id` and `caller_type` from the

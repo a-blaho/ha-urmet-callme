@@ -42,6 +42,15 @@ configuration:
     description: >-
       How long a "ready" (pre-warm) button press keeps the call open, so a following door/gate press
       is instant. Longer keeps the 2Voice line engaged for longer.
+  local_door_open_ip:
+    name: Local door-open IP (optional, 2Voice)
+    description: >-
+      LAN IP of a 1760 2Voice station. When set, door/gate opens are sent directly to the station
+      over the LAN instead of through the Urmet cloud, falling back to the cloud if the local
+      request fails. Leave empty for cloud-only (default).
+  local_door_open_port:
+    name: Local door-open port (optional)
+    description: SIP port on the station for local door-open (default 5060). Only used with local_door_open_ip.
   announce_tts_engine:
     name: Announcement TTS engine (optional)
     description: >-

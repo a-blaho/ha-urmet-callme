@@ -1,5 +1,5 @@
 name: Urmet CallMe (Unofficial)
-version: "1.5.0"
+version: "1.6.0"
 slug: urmet_callme
 description: Control your Urmet intercom from Home Assistant
 url: "https://github.com/a-blaho/ha-urmet-callme"
@@ -50,6 +50,8 @@ schema:
   go2rtc_webrtc_port: "int(1,65535)?"
   door_open_2voice_keepalive: "int(0,60)?"
   door_open_2voice_prewarm_hold: "int(1,60)?"
+  local_door_open_ip: "str?"
+  local_door_open_port: "int(1,65535)?"
   announce_tts_engine: "str?"
   announce_tts_language: "str?"
   announce_open_audio: "bool?"
