@@ -1,5 +1,75 @@
 # Changelog
 
+## 1.6.0
+
+- **Two-way audio (experimental; tested on an Ipercom panel, 2Voice untested).** New option `two_way_audio` (off by default,
+  needs `video: true`): talk to the visitor from a camera card. Give the WebRTC Camera card
+  `media: video,audio,microphone` and switch the camera's "… microphone" switch on (next entry).
+  The add-on then plays your microphone out of the entrance panel: on 2Voice after opening
+  the call's audio the way the official app's "open audio" does (the tone `4`), on Ipercom on the
+  audio the camera's call was answered with (see `two_way_audio_open_at_start` below). During a doorbell ring, switching the microphone on answers the doorbell call, like
+  the app's answer button. Home Assistant must be opened over HTTPS for the browser to hand out the
+  microphone. Live sound is never queued: a backlog is dropped instead of being heard late. With the
+  option on, a microphone on a camera stream reaches the panel from anywhere on your LAN for as long
+  as that camera's microphone switch is on.
+  Home Assistant's own Labs "Two-way audio" button does not apply (it needs a camera entity from an
+  integration; these cameras are go2rtc streams). See DOCS, "Two-way audio".
+- **A "… microphone" switch per camera** (with `two_way_audio`), the add-on's version of the app's
+  microphone button. A card carries the microphone all the time and the switch decides whether the
+  panel hears it: off, the add-on holds the microphone back (the panel hears nothing, no ring is
+  answered); on, it goes through; off again mutes at once. Nothing in the card reconnects, so the
+  picture, the sound and its volume stay as they are. **The microphone is off whenever a camera
+  opens:** the switch belongs to the camera call, so every call starts with it off, it takes "on"
+  only while its camera is being viewed, and it goes back to off by itself when the call ends, or
+  when a card is opened on a call still up. Nothing is remembered between calls or across restarts.
+- **Option `two_way_audio_open_at_start` (Ipercom, on by default).** With two-way audio on, a
+  camera's call is answered with its audio open, and your microphone is held back at the add-on until
+  its switch is on: switching it on interrupts nothing. The official Android app answers listen-only
+  and opens the audio by renegotiating the call when its microphone button is pressed; set the option
+  to `false` for that. Measured on a 4NP panel, whose firmware is built on a 2017 version of the SIP
+  library: a renegotiation that changes nothing but the audio direction makes the panel stop and
+  restart all its streams (no sound for 1.4 s, no picture for 2.4 s, not a packet lost), whoever
+  asks; with the audio open from the answer, switching the microphone on, off and on again left both
+  untouched. The cost: the panel's speaker is on, playing silence, during every camera view. A ringing
+  doorbell is still answered only by switching the microphone on.
+- **Ipercom: opening the call's audio is retried.** The request that opens the audio (for an
+  announcement, and now for the microphone) could not go out while a keyframe request of the add-on
+  was still unanswered on the call, which is the case right after a viewer attaches. It was tried
+  once and then given up, so an announcement to a camera being watched, or a microphone, could play
+  to nobody. It is now repeated until it goes out, and keyframe requests wait meanwhile.
+- **Camera: picture and sound now reach the viewer the way the official app plays them, as two
+  independent streams.** The app receives the panel's video and sound separately and plays each as
+  it arrives. The add-on used to strip their timing, pipe both through an ffmpeg per viewer and have
+  it re-time, re-encode and combine them on one timeline. That tied the sound to the picture: the
+  panel stops sending video for a moment now and then (about 2 s whenever the audio of a running
+  call is opened, as an announcement does), ffmpeg passed no sound meanwhile
+  and then released all of it at once, and the browser played it late: sound behind the picture, for
+  many seconds. Now the media helper relays both streams straight to go2rtc with their own timing:
+  the video exactly as the panel sent it (no re-encoding), the sound as Opus, and nothing in between.
+  In a lab setup with the add-on's go2rtc and a browser, sound and picture stayed within 20 ms of
+  each other, also through a 2.5 s video pause, during which the sound simply carried on. What you
+  may notice:
+  - the picture is the panel's own stream (its resolution and frame rate), and it arrives with less
+    delay; while the panel pauses its video the picture holds and the sound keeps playing;
+  - a camera opens without the black frames the add-on used to send first; the picture appears at
+    the panel's first keyframe, as before;
+  - 2Voice "next camera" with the sound on: the picture holds on the last frame during the re-dial
+    instead of going black;
+  - the stream carries H.264 and Opus. The AAC copy of the sound is gone; go2rtc's own players (WebRTC,
+    and MSE in browsers that play Opus) and the WebRTC card are unaffected.
+  Confirmed on an Ipercom installation (two panels, WebRTC card in the Home Assistant app), with the
+  audio opened in the middle of a view: the picture held for the 1.6 to 2.5 s the panel paused its
+  video, and sound and picture were in step afterwards. The 2Voice path uses the same code and is untested.
+- **Camera: video packets lost on the way from the panel.** The add-on now does what the app's
+  decoder does on a broken picture: it holds the last good picture, asks the panel for a new
+  keyframe and resumes on it, instead of passing damaged frames on.
+- **Echo cancellation off in the media helpers.** The media engine ran its echo canceller, which a
+  phone needs between its loudspeaker and its microphone, on calls that have neither: the "speaker"
+  is the stream to the viewer and the "microphone" is a clip or the viewer's own, already
+  echo-cancelled by their browser. It took the panel's sound as its reference and worked on the
+  outgoing voice with it (the first two-way audio test: "works, but low quality"). Announcements go
+  through the same path.
+
 ## 1.5.0
 
 - **Doorbell: which panel rang.** The `ring` event now carries `caller_id` and `caller_type` from the

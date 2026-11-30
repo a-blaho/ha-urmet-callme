@@ -74,9 +74,16 @@ is the path that works.
    so its go2rtc advertises a reachable WebRTC address - without that the media path can't connect and
    you get a black screen ~half the time.
 
-Audio plays after a **one-click unmute** (browser autoplay policy) - telephone quality (8 kHz
-G.711 upsampled), enough to hear a visitor. go2rtc's own stream pages at `http://<your-ha-host>:1984`
+Audio plays after a **one-click unmute** (browser autoplay policy) - telephone quality (the intercom
+call's own 8 kHz sound), enough to hear a visitor. go2rtc's own stream pages at `http://<your-ha-host>:1984`
 also play every stream (handy for testing); its config/log/add-stream pages are disabled (see below).
+
+**Sound that starts on its own.** Where the browser or app does allow sound without a tap, the card
+can still open muted: it watches whether it is on screen, that makes it try to play before the stream
+has arrived, and it mutes itself when that first try is cancelled. Adding `intersection: 0` to the
+card turns the watcher off, and the sound then starts by itself. Confirmed in the Home Assistant app
+on an iPad, with **Audio** unticked under its Settings → Companion App → Debugging → WKWebView Media
+Playback. The card then keeps streaming when it is scrolled out of view, so give it a view of its own.
 
 **What is reachable on your LAN.** With video on, the add-on's go2rtc listens on the host network
 without a password (the WebRTC card cannot send one), so it is locked down instead: only the
@@ -85,6 +92,11 @@ pages work but the config editor, log, restart and exit endpoints do not exist, 
 program go2rtc is allowed to run is the add-on's own stream script. Anyone on your LAN can still
 *watch* the cameras through port `1984`/`8554`, exactly as they could through the card, so keep
 the add-on on a trusted network. The API port is not something to forward from the internet.
+With `two_way_audio` on, a stream can also carry a microphone. The entrance panel hears it only
+while that camera's microphone switch is on, and the switch is a Home Assistant entity that is off
+except during a camera call in which someone turned it on. For as long as it is on, though, a
+microphone on that camera's stream is passed on wherever on your LAN it comes from, which is why
+the option is off by default.
 
 **Audio works fully on desktop browsers.** On **mobile** (the HA companion app _and_ mobile
 browsers), unmuting can freeze the feed and reload it back to muted - a known limitation of the
@@ -106,10 +118,11 @@ still up and is reused. So:
   at a time. Two always-visible cards aren't recommended - they would keep displacing each other,
   and only one can be live.
 
-The stream includes **one-way audio** (hear the visitor); two-way (talk-back) is not implemented yet.
+The stream carries the visitor's sound (**one-way audio**) by default. To talk back from the card,
+turn on [two-way audio](#two-way-audio-experimental).
 On 2Voice the station's sound stays off on a camera call, as in the official app, unless you turn on
-`video_2voice_audio` (which makes "next camera" slower, see below).
-You can speak *to* the visitor with an announcement instead (see
+`video_2voice_audio` (which makes "next camera" slower, see below) or talk.
+You can also speak *to* the visitor with an announcement (see
 [Announcements](#announcements-experimental)): on 2Voice and, with video on, on Ipercom.
 
 **"… hang up" button.** With video on, each place with a camera gets a **"… hang up"** `button` that
@@ -126,8 +139,8 @@ tone. With video on, each 2Voice place gets a **"… next camera"** `button`: op
 press it to move to the next panel. Like the app, the add-on sends the station's next-camera tone (`3`)
 on the call you are watching, so the picture changes within a second or two. The station only switches
 while the call's sound is off. When the sound is on (`video_2voice_audio`, or after an announcement on
-the camera call), a press **calls the station again** instead: a few seconds of black, and the
-station's relays click. While a panel is shown, the door/gate buttons open *that* panel's door and gate
+the camera call), a press **calls the station again** instead: the picture holds for a few seconds, and
+the station's relays click. While a panel is shown, the door/gate buttons open *that* panel's door and gate
 (the tone goes on the camera call). A door/gate press with the camera closed always reaches the first
 panel, and a new camera call always starts on it. The station may cycle through empty positions as
 well (a 1760/16U with two cameras cycles four: two cameras, then a frozen and a black picture), so keep
@@ -218,6 +231,121 @@ a press during a preview does not open the door on yours, please open an issue w
 ringing your indoor monitor). If you test this, watch that your monitor stays quiet. Set
 `log_level: debug` and the add-on log shows each step (`[station] …`) for troubleshooting.
 
+### Two-way audio (experimental)
+
+Set `two_way_audio: true` (together with `video: true`) to talk to the visitor from the camera card,
+the way the official app's microphone does. It is new in 1.6.0 and so far **confirmed on one Ipercom
+panel only; 2Voice is untested**. Please report how it behaves on yours, with the add-on log of one
+conversation.
+
+Two things are needed on the Home Assistant side, both browser rules rather than the add-on's:
+**Home Assistant must be opened over HTTPS** (browsers and the companion app give a page the
+microphone only then), and you have to allow the microphone when the browser asks.
+
+Each camera gets a **"… microphone"** `switch` entity: the add-on's version of the app's microphone
+button. Give the card the microphone and put the switch next to it:
+
+```yaml
+type: custom:webrtc-camera
+server: http://homeassistant.local:1984
+url: urmet_cam_0
+mode: webrtc
+media: video,audio,microphone
+```
+
+```yaml
+type: tile
+entity: switch.front_door_microphone # the camera's "… microphone" switch
+tap_action:
+  action: toggle
+```
+
+**The microphone is off whenever a camera opens.** The switch belongs to the camera call you are
+watching, as the button in the app does. Every call starts with it off, you switch it on to talk,
+and it goes back to off by itself when the call ends: you closed the card, the panel ended the call,
+or someone opened the other camera. It also goes off when a card is opened on a call that is still
+up (the add-on keeps a call for 10 seconds after its last viewer left). Nothing is remembered from
+one call to the next or across a restart, so nobody opens a camera and finds the microphone live.
+For the same reason the switch takes "on" only while its camera is being viewed; pressed at any
+other time it drops back to off.
+
+While the switch is off the add-on holds your microphone back: the panel hears nothing, and a ring
+the camera is showing is not answered. Turning it on does what is described below, and turning it
+off again mutes you at once. Nothing in the card reconnects either way, so the picture and the sound
+you hear carry on. Your browser shows its microphone as in use for as long as the card is open, also
+while the switch is off: the sound then gets as far as the add-on and is dropped there. If you would
+rather the browser kept its microphone to itself until you talk, give the card two streams, the
+second one with the microphone (the mode label in the card's corner switches between them, see
+[the card's README](https://github.com/AlexxIT/WebRTC#two-way-audio)); the card reconnects on each
+switch, and the microphone switch still decides whether the panel hears you:
+
+```yaml
+type: custom:webrtc-camera
+server: http://homeassistant.local:1984
+streams:
+  - url: urmet_cam_0 # watch and listen
+    mode: webrtc
+  - url: urmet_cam_0 # the same, with your microphone
+    mode: webrtc
+    media: video,audio,microphone
+```
+
+**Ipercom: the call's audio is open from the start.** With two-way audio on, the add-on answers a
+camera's call with the audio already open and holds your microphone back until its switch is on.
+Switching it on, off and on again then changes nothing on the call, so neither the picture nor the
+sound you hear is interrupted. This is `two_way_audio_open_at_start`, on by default. What it costs:
+the panel's speaker is on, playing silence, during every view of the camera (also from a card
+without a microphone) instead of only once you talk.
+
+The official Android app does it the other way round: it answers listen-only and opens the audio,
+with a renegotiation of the call, when you press its microphone button. Set
+`two_way_audio_open_at_start: false` for exactly that. On the panels measured so far, whose firmware
+is built on a 2017 version of the SIP library, that renegotiation makes the panel stop and restart
+all its streams: the sound is gone for about 1.4 s and the picture holds for about 2.4 s, at the
+moment you start talking. That is the panel's doing and happens whoever asks; a panel on newer
+firmware may not do it. A ringing doorbell is not affected either way: it is answered only when you
+switch the microphone on. On 2Voice the audio is opened with a tone, not a renegotiation, and
+`video_2voice_audio` opens it on every camera call.
+
+What the add-on does when you switch the microphone on is what the app does:
+
+- It makes sure **the call's audio is open**, the app's "open audio" button: the tone `4` on 2Voice;
+  on Ipercom it is open already, from the answer (with `two_way_audio_open_at_start: false` it is
+  opened now, by a renegotiation, as in the app). Your microphone then goes to the panel's speaker
+  until you switch it off or the call ends. As in the app, the call's audio stays open until the
+  call ends.
+- **During a doorbell ring** the camera shows the ring without answering it. Switching the microphone
+  on then **answers the doorbell call**, like the app's answer button, so your phones stop ringing.
+- **Ipercom:** the panel switches its speaker on a few seconds after the audio opens (about 5 s on
+  the panel tested for announcements). With the audio open from the start that has usually passed by
+  the time you talk; right after opening a camera, wait a moment before you speak.
+- **2Voice:** once the audio is open, "next camera" has to call the station again (see above).
+- An announcement sent while you talk plays instead of your microphone until it is over.
+- Your voice is not buffered: when sound piles up (while the audio is still opening, or on a slow
+  connection) the add-on drops the oldest of it rather than let the visitor hear you late.
+- One microphone per camera at a time. Talking rides the camera view and never places a call of its
+  own, so it ends when the camera call ends, for example when someone opens the other camera on
+  Ipercom; the switch is then off again, and the next call starts silent.
+
+While you talk, your device plays the visitor's sound next to its open microphone. Browsers cancel
+that echo fairly well; if the visitor hears themself, use headphones.
+
+**Home Assistant's own "Two-way audio" (Labs, 2026.11)** does not apply here: its talk button appears
+only on a camera *entity* whose integration declares the feature, and this add-on's cameras are go2rtc
+streams, not entities. The WebRTC Camera card is the way to talk.
+
+In the log, a conversation shows as `[video]`/`[2voice] microphone switch of …: on, until this call
+ends` (`off` when you switch it off, `off again, …` when the call took it along or a card was opened
+anew, and `stays off` when it was pressed with no camera on view), `microphone on …: through to the panel` or
+`opening the call's audio`,
+the helper's `[recv]`/`[station] microphone: …` lines (the open-audio step, or the ring it answered),
+and `[atap] microphone: audio arriving …`, a level line every 10 s, and a closing `session over`
+summary: how much audio arrived, its peak level, and how much was dropped as backlog. A peak near 0%
+means the browser sent silence (a muted or wrong microphone); no `audio arriving` line at all means
+the browser sent nothing (no HTTPS, or the microphone was not allowed). The `format check` line
+after the summary says whether the browser sent the audio format the add-on asked for; a
+`FORMAT MISMATCH` there means distorted sound at the panel and is worth reporting.
+
 ### Announcements (experimental)
 
 Each 2Voice place, and with `video: true` each Ipercom camera (entrance panel), gets a
@@ -300,6 +428,8 @@ on **Show unused optional configuration options** to set one.
 | `doorbell`                                     | Expose a doorbell `event` entity per panel (default `true`; requires monitor set to "remote")                                                  |
 | `video`                                        | Stream entrance cameras via embedded liblinphone + go2rtc (default `false`)                                                                    |
 | `video_2voice_audio`                           | 2Voice: open the station's sound on every camera call, for the entrance sound; "next camera" then re-dials (default `false`)                   |
+| `two_way_audio`                                | With `video`: talk to the visitor from a camera card with a microphone, while the camera's "… microphone" switch is on; it is off at the start of every call (default `false`) |
+| `two_way_audio_open_at_start`                  | Ipercom, with `two_way_audio`: answer camera calls with the audio open, so the microphone switch only mutes and unmutes and nothing pauses; `false` = listen-only until the microphone is switched on, as in the Android app (default `true`) |
 | `door_open_2voice_keepalive`                   | 2Voice: seconds to keep the call open after an unlock so a follow-up (e.g. door → gate) is instant (default `4`; `0` = a fresh call per press) |
 | `door_open_2voice_prewarm_hold`                | 2Voice: seconds a **"… ready"** (pre-warm) button press keeps the call open, so a following door/gate press is instant (default `15`)          |
 | `announce_tts_engine`                          | Announcements: TTS entity for spoken messages, e.g. `tts.piper` (default: the first one Home Assistant has)                                    |
@@ -317,6 +447,21 @@ Everything is logged to the add-on log, timestamped and tagged by component
 
 - `info` (default): login, SIP registration, gateway resolution, discovered entrances, every open (which door + result), MQTT connect, reconnects, inbound calls.
 - `debug`: full SIP request/response trace, cloud HTTP calls, message bodies - useful for diagnosing. Inbound calls (if the panel ever forwards to this account) log a `[sip] INBOUND CALL: …` line. With video on, the media helper also logs liblinphone's warnings, the audio level reaching the FIFO once a second (`[atap] audio ~1s: …`) and the audio RTP/RTCP counters every 5 s (`[recv] audio rtp: …`); every camera call logs its negotiated directions and ends with an audio packet total, so a silent camera can be told apart as "the panel sent no audio" versus "audio arrived but was not decoded". liblinphone's full SIP/media trace is not part of `debug` (at a hundred lines a second it pushes everything else out of the log); a developer build gets it with `RECV_TRACE=1` / `STATION_TRACE=1` in the container's environment.
+
+The camera's way to the viewer is logged at `info` by the media helper:
+
+- `[pub] camera stream open to go2rtc …` when a viewer's stream starts, and `[pub] camera stream
+  closed: …` when it ends, with who ended it (go2rtc, when its last viewer left, or the call) and how
+  much was sent.
+- `[tap] RTP #0 …` to `#11`: how the call's video begins (parameter sets, keyframes, frames).
+- `[tap] the panel sent no video for … ms`: the panel paused its picture for a second or more. A panel
+  on older firmware does, for about 2.4 s, whenever the audio of a call that is already up is opened:
+  for an announcement on a camera being watched, or for the microphone with
+  `two_way_audio_open_at_start: false`. The sound is a stream of its own on the way to you.
+- `[tap] video packets were lost …`: the picture is held until the panel's next keyframe, which the
+  add-on asks for.
+- With `debug`, a line per second each for the video (`[tap] video ~1s: … pictures … longest gap …`)
+  and the sound (`[atap] audio ~1s: … relayed=…`).
 
 Announcements are logged step by step at `info`, numbered (`[announce] #3 …`) so one can be followed
 through the log:
@@ -344,4 +489,4 @@ Passwords/tokens are redacted.
 
 Pure Node SIP-over-TLS over one persistent connection: REGISTER → `get_gateway_sip_address_req` (dynamic gateway) → `configuration_read/residentDoors` (entrances) → `open_door_req`. Door-open needs no media. The connection is reused for all requests (Flexisip only trusts requests on the registered connection).
 
-Video (when enabled) reuses that control plane to place camera calls (`call_device_req`, routed to a single shared dedicated account via the split-account trick - one video call at a time) but hands the actual media to an embedded **liblinphone** receiver - the only stack that makes the panel's relay stream - which taps the H.264 and feeds it to **go2rtc**. A per-camera **ffmpeg** re-encodes the tapped stream to a clean constant-framerate stream (the raw stream is timestamp-less, so a passthrough copy played back at a broken framerate).
+Video (when enabled) reuses that control plane to place camera calls (`call_device_req`, routed to a single shared dedicated account via the split-account trick - one video call at a time) but hands the actual media to an embedded **liblinphone** receiver - the only stack that makes the panel's relay stream. Like the official app, which plays the panel's picture and sound as two separate streams, the receiver relays them to **go2rtc** as two separate streams with their own timing: the video exactly as the panel sent it, the sound as Opus. Nothing combines or re-encodes them on the way, so a pause in one never holds up the other.

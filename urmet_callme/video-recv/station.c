@@ -11,13 +11,17 @@
  *   - door / gate: an in-call DTMF tone (DOOR_DTMF='1', GATE_DTMF='2', as SIP INFO), on the call
  *     that is up or on one placed for it (register once at startup; each press then pays only the
  *     call-setup time)
- *   - camera: tap the call's H.264 (h264tap.h) and decoded audio (lpcommon.h) into the FIFOs the
- *     control plane names, on the call that is up or on one placed for it; priming black frames and
- *     keyframe nudges until the first IDR; the call ends on an idle timeout when no reader drains
+ *   - camera: relay the call's H.264 (h264tap.h) and decoded audio (lpcommon.h) to go2rtc, at the
+ *     address the control plane names, as two independent streams (campub.h), on the call that is up
+ *     or on one placed for it; keyframe nudges until the first one; the call ends on an idle timeout
+ *     when no viewer is left. The stream to go2rtc belongs to this process, not to a call, so it
+ *     stays up across the re-dial of a camera switch
  *   - next camera: DTMF '3' on the live call while its audio is still closed; with the audio open the
  *     station ignores it, so the call is re-placed and the '3's sent before the audio is reopened
  *   - open audio: DTMF '4' (announcements, or the entrance sound on every camera call)
  *   - announcements: a clip read from the talk FIFO (talkout.h) goes out as the call's audio
+ *   - two-way audio: the viewer's microphone (STATION_MIC_IN, talkout.h MicIn) goes out the same way,
+ *     after the open-audio digit, the app's button before you talk; on a held ring it answers the ring
  *   - doorbell ring: held unanswered; a door press / announcement during it answers it (the station
  *     refuses new calls while ringing); the camera shows it with early media, as the app does
  * Before 2026-11 this was two processes (opendoor for the door, recv in outgoing mode for the camera),
@@ -33,10 +37,10 @@
  * Usage: station <in-username> <in-password> <out-sip-uri>
  *   env: STATION_DATA_DIR (writable, unique per place), STATION_UUID (stable +sip.instance id),
  *        STATION_KEEPALIVE_MS, STATION_PREWARM_HOLD_MS, STATION_IDLE_SECONDS, STATION_MAC,
- *        STATION_AUDIO_IN, STATION_TALK_DTMF, STATION_TALK_START_MS, STATION_ANSWER_RING,
+ *        STATION_AUDIO_IN, STATION_MIC_IN, STATION_TALK_DTMF, STATION_TALK_START_MS, STATION_ANSWER_RING,
  *        STATION_OPEN_AUDIO_AT_START, STATION_SWITCH_GAP_MS, STATION_CAM_CYCLE,
  *        STATION_REDIAL_DELAY_MS, STATION_SWAP_DEBOUNCE_MS, STATION_VIDEO, STATION_DEBUG,
- *        STATION_TRACE, SIP_REALM, RECV_BLACK_FRAME (h264tap.h)
+ *        STATION_TRACE, SIP_REALM
  */
 #include <stdarg.h>
 #include <stdio.h>
@@ -45,16 +49,18 @@
 static void slog(const char *fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
+  flockfile(stdout); /* several threads log; a line and its flush stay together */
   vprintf(fmt, ap);
-  va_end(ap);
   fflush(stdout);
+  funlockfile(stdout);
+  va_end(ap);
 }
 #define TAP_LOG slog
 #include "lpcommon.h"
 
-/* ---- camera targets: the FIFO pair the control plane named with 'V' ("" = no camera) ---- */
-static char g_cam_audio[256] = "";
-static void lp_atap_target(char *out, size_t outsz) { snprintf(out, outsz, "%s", g_cam_audio); }
+/* ---- camera target: go2rtc's address for this place's camera stream, which the control plane named
+ * with 'V' ("" = no camera). The call's video and sound are published there (campub.h). ---- */
+static char g_cam_url[CAMPUB_URL_MAX] = "";
 
 /* ---- state ---- */
 static LinphoneCall *g_call = NULL;
@@ -69,12 +75,20 @@ static int g_call_is_camera = 0; /* g_call was placed with the camera offer/head
  * every new call, so an announcement or door press during the ring can't place its own call; it
  * answers this one instead (answer_ring). NULL = no ring, or not holding rings. */
 static LinphoneCall *g_ring = NULL;
-static int g_cam_on = 0;        /* taps targeted at the camera FIFOs (CAMERA ok sent, no end yet) */
+static int g_cam_on = 0;        /* the camera is being published (CAMERA ok sent, no end yet) */
 static int g_cam_live = 0;      /* CAMERA live sent for this picture (first keyframe) */
 static int g_talk_waiting = 0; /* a 'T' arrived and its clip has not started yet (talkout.h: g_talk_active) */
 static int g_cam_pending = 0;   /* camera asked for while an audio-only call was up: place one after it */
 static int g_audio_opened = 0;  /* the open-audio DTMF went out on this call */
+static int g_audio_nodigit = 0; /* ...or rather did not: an announcement told to send none "opened" it */
 static int g_audio_want = 0;    /* open the audio on this call (at start, or asked by 'A'/'T') */
+/* Two-way audio ('M'): the viewer's microphone wants the audio open until this monotonic ms. A
+ * deadline, not a flag, so it carries over a camera-switch re-dial (the re-placed call reopens the
+ * audio for it) and lapses by itself once the microphone has gone quiet: a later call, or a later
+ * re-dial of this one, is then not opened for a session that is over. */
+static long long g_mic_until = 0;
+#define MIC_WAIT_MS 30000  /* after an 'M': the microphone audio must start within this */
+#define MIC_LINGER_MS 5000 /* after the last microphone audio: how long the session still counts */
 static int g_audio_at_start = 0; /* STATION_OPEN_AUDIO_AT_START: open it on every camera call */
 static time_t g_video_deadline = 0; /* nudge for a keyframe until this time; give up if none (0=off) */
 static time_t g_last_vfu = 0;       /* last keyframe nudge, to rate-limit to ~1/s */
@@ -97,7 +111,6 @@ static int g_switch_left = 0;      /* '3's still to send on this call */
 static long long g_switch_next_ms = 0; /* when the next '3' (or the closing '4') may go out */
 static int g_n_waiting = 0;        /* 'N' commands awaiting their RESULT line */
 static time_t g_switch_vfu_until = 0; /* keyframe nudges for the new panel's picture until then */
-static int g_hold_fd[2] = {-1, -1};   /* our own writer on the FIFOs across a re-dial */
 static long long g_redial_at_ms = 0;  /* don't place the re-dial before this */
 static int g_redial_tries = 0;        /* re-dial attempts left for this switch */
 #define REDIAL_TRIES 3
@@ -200,11 +213,8 @@ static void camera_off(const char *why) {
   if (!g_cam_on) return;
   g_cam_on = 0;
   g_cam_live = 0;
-  tap_targets_lock();
-  g_tap_target[0] = '\0';
-  g_cam_audio[0] = '\0';
-  g_tap_gen++; /* the taps on a call that stays up close their FIFOs */
-  tap_targets_unlock();
+  g_cam_url[0] = '\0';
+  campub_set_target(""); /* a call that stays up is no longer sent anywhere */
   g_video_deadline = 0;
   g_switch_vfu_until = 0;
   g_last_drain = 0;
@@ -213,11 +223,8 @@ static void camera_off(const char *why) {
 
 static void camera_fail(const char *why) {
   g_cam_on = 0;
-  tap_targets_lock();
-  g_tap_target[0] = '\0';
-  g_cam_audio[0] = '\0';
-  g_tap_gen++;
-  tap_targets_unlock();
+  g_cam_url[0] = '\0';
+  campub_set_target("");
   slog("[station] camera: %s\nCAMERA fail %s\n", why, why);
 }
 
@@ -359,6 +366,7 @@ static int answer_ring(LinphoneCore *lc, const char *what) {
   g_streams = 0;
   g_ended = 0;
   g_audio_opened = 1; /* an answered ring has its audio open already */
+  g_audio_nodigit = 0;
   LinphoneStatus rc = linphone_call_accept_with_params(c, p);
   linphone_call_params_unref(p);
   slog("[station] ring: the station is ringing -> answering the ring call for the %s (%s)\n",
@@ -393,6 +401,7 @@ static LinphoneCall *place_call(LinphoneCore *lc, const char *out_uri, const cha
   g_streams = 0;
   g_ended = 0;
   g_audio_opened = 0;
+  g_audio_nodigit = 0;
   g_audio_want = camera ? g_audio_at_start : 0; /* per call: 'T'/'A' set it again for theirs */
   const char *mac = phase_b_mac();
   LinphoneAddress *to = linphone_factory_create_address(linphone_factory_get(), out_uri);
@@ -456,58 +465,16 @@ static void bye_call(LinphoneCore *lc) {
   g_streams = 0;
   g_ended = 0; /* consume: place_call sets it fresh for the next call */
   g_audio_opened = 0;
+  g_audio_nodigit = 0;
   g_swap_until_ms = 0;
+  /* The microphone's wish for open audio ends with its call, except across a camera-switch re-dial. */
+  if (!g_redial_req && !g_redialing && !g_cam_pending) g_mic_until = 0;
   /* A camera switch re-dial and a camera call pending after an audio-only one keep the camera on and
    * its targets: the next call carries the picture. The pending one waits the re-dial pause from
    * here: the station declines a call placed right after the last one ended. */
   if (g_cam_pending) g_redial_at_ms = now_ms() + redial_delay_ms();
   if (g_cam_on && !g_redial_req && !g_redialing && !g_cam_pending)
     camera_off("the call carrying the picture ended");
-}
-
-/* Keep the camera's FIFOs open across a re-dial. The per-call taps close theirs when the call ends,
- * and with no writer left the reader (stream.sh's ffmpeg) would see EOF and end the go2rtc stream,
- * making every viewer reconnect. O_RDWR|O_NONBLOCK like the taps: never blocks, never EPIPEs. */
-static void hold_fifos(int on) {
-  const char *paths[2] = {g_tap_target, g_cam_audio};
-  for (int k = 0; k < 2; k++) {
-    if (on && g_hold_fd[k] < 0) {
-      if (paths[k][0]) g_hold_fd[k] = open(paths[k], O_RDWR | O_NONBLOCK);
-    } else if (!on && g_hold_fd[k] >= 0) {
-      close(g_hold_fd[k]);
-      g_hold_fd[k] = -1;
-    }
-  }
-}
-
-/* Feed the held FIFOs while a switch has no call carrying media: black frames at ~25 fps and
- * silence at 8 kHz s16le. With nothing on its inputs ffmpeg stops sending to go2rtc, which drops
- * the idle publisher after a few seconds, and the viewer's card freezes until a reload (issue #20).
- * Only while no call is past ringing, so this never writes into a FIFO the new call's taps already
- * write to. */
-static long long g_fill_ms = 0;
-static void feed_switch_gap(void) {
-  int media = g_call && linphone_call_get_state(g_call) != LinphoneCallOutgoingInit &&
-              linphone_call_get_state(g_call) != LinphoneCallOutgoingProgress &&
-              linphone_call_get_state(g_call) != LinphoneCallOutgoingRinging;
-  if (!g_redialing || media || g_hold_fd[0] < 0) { g_fill_ms = 0; return; }
-  long long now = now_ms();
-  if (g_fill_ms == 0) {
-    g_fill_ms = now;
-    slog("[station] camera switch: feeding black + silence until the new call's media\n");
-    if (g_black) (void)!write(g_hold_fd[0], g_black, g_black_len);
-    return;
-  }
-  long long ms = now - g_fill_ms;
-  if (ms < 40) return;
-  g_fill_ms = now;
-  if (g_black) (void)!write(g_hold_fd[0], g_black, g_black_len); /* drop on EAGAIN, like the tap */
-  if (g_hold_fd[1] >= 0) {
-    static const unsigned char zero[4096];
-    size_t n = (size_t)(ms * 16); /* 8000 samples/s * 2 bytes */
-    if (n > sizeof zero) n = sizeof zero;
-    (void)!write(g_hold_fd[1], zero, n);
-  }
 }
 
 static void answer_switches(const char *result, const char *why) {
@@ -523,9 +490,11 @@ static void open_audio_now(LinphoneCall *call, int talk) {
   g_audio_opened = 1;
   const char *d = talk ? getenv("STATION_TALK_DTMF") : "4";
   if (!d || !*d) {
+    g_audio_nodigit = 1; /* the microphone, which always needs the digit, may still send it */
     slog("[station] announce: no open-audio digit configured (sending none)\n");
     return;
   }
+  g_audio_nodigit = 0;
   LinphoneStatus st = linphone_call_send_dtmf(call, d[0]);
   slog("[station] open-audio DTMF '%c' sent (SIP INFO) -> %s\n", d[0], st == 0 ? "ok" : "FAILED");
 }
@@ -568,24 +537,22 @@ static void read_rest_of_line(char *out, size_t outsz) {
   out[n] = '\0';
 }
 
-/* 'V <h264 fifo> <pcm fifo>': the camera wants the picture. On the held ring: early media (the
+/* 'V <go2rtc address>': the camera wants the picture. On the held ring: early media (the
  * station streams while the call keeps ringing, so the phones keep ringing too; only when its video is
  * recvonly/sendrecv for us -- the app's isEarlyMediaAllowed check). On a call that is up and carries
- * video (an answered ring, a camera call, a cloud-listed door call): adopt it, the taps pick the
- * targets up at the next keyframe. On an audio-only call (phase-B door): it ends and a camera call
+ * video (an answered ring, a camera call, a cloud-listed door call): adopt it, its video goes out
+ * from the next keyframe. On an audio-only call (phase-B door): it ends and a camera call
  * follows. With no call: place the camera call. Replies CAMERA ok, or CAMERA fail <why>. */
 static void camera_on(LinphoneCore *lc, const char *out_uri, long long now, long long *call_placed_at) {
-  char line[600], h264[256] = "", pcm[256] = "";
+  char line[600], url[CAMPUB_URL_MAX] = "";
   read_rest_of_line(line, sizeof line);
-  if (sscanf(line, " %255s %255s", h264, pcm) < 2) {
-    camera_fail("no FIFO paths given");
+  if (sscanf(line, " %255s", url) < 1) {
+    camera_fail("no stream address given");
     return;
   }
-  tap_targets_lock();
-  snprintf(g_tap_target, sizeof g_tap_target, "%s", h264);
-  snprintf(g_cam_audio, sizeof g_cam_audio, "%s", pcm);
-  g_tap_gen++; /* the taps of a call already up reopen on these paths and gate on a fresh keyframe */
-  tap_targets_unlock();
+  snprintf(g_cam_url, sizeof g_cam_url, "%s", url);
+  campub_set_target(g_cam_url); /* connects now: the viewer's tracks are there before the picture */
+  g_tap_gen++; /* a call already up sends its video there from the next keyframe */
   g_cam_on = 1;
   g_cam_live = 0;
   g_cam_pending = 0;
@@ -599,6 +566,13 @@ static void camera_on(LinphoneCore *lc, const char *out_uri, long long now, long
     if (vd != LinphoneMediaDirectionSendOnly && vd != LinphoneMediaDirectionSendRecv) {
       slog("[station] camera: the ring call offers no video for us (station sends: %s)\n", dir_name(vd));
       camera_fail("no video on the ring call");
+      return;
+    }
+    if (linphone_call_get_state(g_ring) == LinphoneCallIncomingEarlyMedia) {
+      /* Shown already (a viewer who left and came back while it still rings): early media can be
+       * accepted only once, and the address to send it to was just renewed above. */
+      slog("[station] camera: the ringing call's picture is running already -> to the viewer again\n");
+      slog("CAMERA ok\n");
       return;
     }
     LinphoneStatus st = linphone_call_accept_early_media(g_ring);
@@ -713,6 +687,38 @@ static void command_loop(LinphoneCore *lc, const char *out_uri, long long keepal
         else slog("[station] open audio requested -> once the call's media is up\n");
         continue;
       }
+      if (c == 'Q') {
+        /* The microphone switch went off: discard the viewer's voice from now on, and stop wanting
+         * the audio open for it (a camera-switch re-dial must not reopen it). Nothing is closed on the
+         * call that is up, so an 'M' brings the voice back at once. */
+        if (!g_mic_muted) slog("[station] microphone: switched off -> discarding its audio\n");
+        g_mic_muted = 1;
+        g_mic_until = 0;
+        continue;
+      }
+      if (c == 'M') {
+        if (g_mic_muted) slog("[station] microphone: switched on again\n");
+        g_mic_muted = 0;
+        /* Two-way audio: the viewer's microphone (STATION_MIC_IN) is about to talk. Open the audio of
+         * the call that is up, as the app's open-audio button; with only a held ring (the camera is
+         * showing it with early media), answer the ring, as the app's answer button. With neither it
+         * is ignored: the control plane sends this for a camera being viewed, so a call is up or being
+         * re-placed, and a request must not open the audio of some later call. */
+        if (!g_call && !g_redial_req && !g_redialing) {
+          if (!g_ring) {
+            slog("[station] microphone: requested with no call up -> ignored\n");
+            continue;
+          }
+          if (!place_call(lc, out_uri, "microphone", prewarm_camera())) continue; /* answers the ring */
+          call_placed_at = now;
+        }
+        g_mic_until = now + MIC_WAIT_MS;
+        slog("[station] microphone: requested -> %s\n",
+             g_audio_opened && !g_audio_nodigit ? "the call's audio is open already"
+             : g_call && g_streams && !g_switching ? "opening the audio of the call up"
+                                                   : "the audio opens once the call's media runs");
+        continue;
+      }
       if (c == 'V') {
         camera_on(lc, out_uri, now, &call_placed_at);
         continue;
@@ -729,7 +735,6 @@ static void command_loop(LinphoneCore *lc, const char *out_uri, long long keepal
           g_redial_req = g_redialing = g_switching = 0;
           g_cam_steps = 0;
           answer_switches("fail", "hung up");
-          hold_fifos(0);
         }
         g_cam_pending = 0;
         camera_off("hung up");
@@ -784,7 +789,6 @@ static void command_loop(LinphoneCore *lc, const char *out_uri, long long keepal
         slog("[station] next camera requested with the audio open -> re-dialing to send '3' x%d first\n",
              g_cam_steps);
         g_redial_req = 1;
-        hold_fifos(1);
         if (g_call) linphone_call_terminate(g_call);
         continue;
       }
@@ -827,7 +831,6 @@ static void command_loop(LinphoneCore *lc, const char *out_uri, long long keepal
         g_redialing = 0;
         g_cam_pending = 0;
         answer_switches("fail", "the call could not be placed");
-        hold_fifos(0);
         camera_fail("the station call could not be placed");
       }
     }
@@ -847,13 +850,22 @@ static void command_loop(LinphoneCore *lc, const char *out_uri, long long keepal
       } else {
         g_switching = 0;
         answer_switches("ok", NULL);
-        hold_fifos(0); /* the new call's taps have long had their own writers */
         g_switch_vfu_until = time(NULL) + 5;
         last_activity = now;
       }
     }
+    /* Two-way audio: while microphone audio arrives the call is in use and, unless the microphone is
+     * switched off, its audio stays wanted. */
+    if (g_mic_active) {
+      if (!g_mic_muted) g_mic_until = now + MIC_LINGER_MS;
+      last_activity = now;
+    }
+    const int mic_wanted = now < g_mic_until;
     if (g_call && g_streams && !g_switching) {
-      if (g_audio_want && !g_audio_opened) open_audio_now(g_call, g_talk_waiting || g_talk_active);
+      /* The microphone always needs the digit: an announcement told to send none left it unsent. */
+      if (mic_wanted && g_audio_opened && g_audio_nodigit) g_audio_opened = 0;
+      if ((g_audio_want || mic_wanted) && !g_audio_opened)
+        open_audio_now(g_call, !mic_wanted && (g_talk_waiting || g_talk_active));
       if (qn > 0 && now >= g_swap_until_ms) {
         for (int i = 0; i < qn; i++) send_tone(queue[i], &last_activity, now);
         qn = 0;
@@ -901,14 +913,15 @@ static void command_loop(LinphoneCore *lc, const char *out_uri, long long keepal
       if (g_talk_waiting) slog("[station] announce: FAILED -- the call never came up\n");
       g_talk_waiting = 0;
       talk_deadline = 0;
-      if (g_redialing || g_switching) { g_redialing = g_switching = 0; answer_switches("fail", "no media"); hold_fifos(0); }
+      if (g_redialing || g_switching) { g_redialing = g_switching = 0; answer_switches("fail", "no media"); }
       bye_call(lc);
     }
     /* Station ended the call on its own (or our BYE for a switch was answered). */
     if (g_ended) {
       if (g_redial_req) {
         /* Our BYE for a camera switch was answered: place the call again (above) instead of giving
-         * up. Queued door/gate tones and the FIFO hold carry over to the new call. */
+         * up. Queued door/gate tones carry over to the new call, and so does the stream to the
+         * viewer, which is not tied to a call: the picture holds until the new call's first keyframe. */
         g_redial_req = 0;
         g_redialing = 1;
         g_redial_tries = REDIAL_TRIES;
@@ -934,12 +947,10 @@ static void command_loop(LinphoneCore *lc, const char *out_uri, long long keepal
         if (g_redialing || g_switching) {
           g_redialing = g_switching = 0;
           answer_switches("fail", "the call ended before the switch");
-          hold_fifos(0);
         }
         bye_call(lc);
       }
     }
-    feed_switch_gap();
     /* After a camera switch: keyframe nudges for the new panel's picture. Its first frames may be
      * P-frames of a stream we hold no keyframe for. Never hangs up: the call is fine either way. */
     if (g_call && g_streams && g_cam_on && g_switch_vfu_until) {
@@ -951,9 +962,9 @@ static void command_loop(LinphoneCore *lc, const char *out_uri, long long keepal
       }
     }
     /* Nudge for a keyframe until the tap reports an IDR. The panel does not always emit a start-of-
-     * call IDR, and without the nudge the tap gates output forever (black). On the IDR, start the
+     * call IDR, and without the nudge the tap holds the video back forever. On the IDR, start the
      * reader-idle clock and tell the control plane. If none arrives within the window, give up so
-     * go2rtc retries from a clean state instead of holding a black channel. */
+     * go2rtc retries from a clean state instead of holding a stream without a picture. */
     if (g_call && g_streams && g_cam_on && g_video_deadline) {
       time_t tnow = time(NULL);
       if (g_keyframe_seen) {
@@ -971,20 +982,34 @@ static void command_loop(LinphoneCore *lc, const char *out_uri, long long keepal
         nudge_keyframe(g_call, "-- no IDR yet");
       }
     }
-    /* Camera idle: no reader drained the FIFO for g_idle_seconds -- the viewer is really gone, not
+    /* Video packets were lost on the way from the station while someone watches: the tap holds the
+     * picture until a keyframe (h264rtp.h), so ask for one, ~1/s, as the app's decoder does. */
+    if (g_call && g_streams && g_cam_on && g_tap_want_keyframe && !g_video_deadline && !g_switch_vfu_until) {
+      time_t tnow = time(NULL);
+      if (tnow != g_last_vfu && linphone_call_get_state(g_call) == LinphoneCallStreamsRunning) {
+        g_last_vfu = tnow;
+        nudge_keyframe(g_call, "-- video packets were lost");
+      }
+    }
+    /* Camera idle: nothing reached a viewer for g_idle_seconds -- the viewer is really gone, not
      * just a go2rtc probe / WebRTC reconnect blip. The picture stops; a camera call then ends after
      * the keep-alive (a viewer coming straight back rides it: instant flip-back). */
-    const int cam_watched = g_cam_on && g_last_drain && time(NULL) - g_last_drain < g_idle_seconds;
-    if (g_cam_on && g_last_drain && !cam_watched) {
-      camera_off("no FIFO reader for a while");
+    /* A camera that is still waiting for its own call (g_cam_pending: it follows the announcement
+     * on the audio-only call that is up) is not being watched yet, although its viewer already gets
+     * that call's sound: the call up must still end on its keep-alive for the camera call to come. */
+    const int cam_showing = g_cam_on && !g_cam_pending;
+    const int cam_watched = cam_showing && g_last_drain && time(NULL) - g_last_drain < g_idle_seconds;
+    if (cam_showing && g_last_drain && !cam_watched) {
+      camera_off("no viewer for a while");
       last_activity = now;
     }
     /* Idle -> release the bus/monitor. A pre-warm holds the call up until warm_deadline even with no
      * tone yet (last_activity stays 0), so require both the keep-alive idle AND the warm window past.
      * A watched camera keeps its call up; a camera call waiting for its first picture too. */
     const int cam_pending_picture = g_cam_on && g_call_is_camera && !g_cam_live;
-    if (g_call && g_streams && !g_talk_active && !cam_watched && !cam_pending_picture && qn == 0 &&
-        now - last_activity > keepalive_ms && now > warm_deadline && now > talk_deadline) {
+    if (g_call && g_streams && !g_talk_active && !g_mic_active && !cam_watched &&
+        !cam_pending_picture && qn == 0 && now - last_activity > keepalive_ms && now > warm_deadline &&
+        now > talk_deadline) {
       slog("[station] keep-alive idle -> hanging up\n");
       bye_call(lc);
     }
@@ -1009,12 +1034,18 @@ int main(int argc, char **argv) {
             "    'T'        announcement: hold a call for a clip read from STATION_AUDIO_IN (s16le 8 kHz\n"
             "               mono PCM); STATION_TALK_DTMF = open-audio digit to send first (empty = none),\n"
             "               STATION_TALK_START_MS = how long the clip may take to start\n"
-            "    'V <h264 fifo> <pcm fifo>'  camera: tap the call's video/audio into those FIFOs (on the\n"
-            "               held ring with early media, on the call up, or on a camera call placed for\n"
-            "               it); answered with 'CAMERA ok|fail <why>', then 'CAMERA live' at the first\n"
-            "               keyframe and 'CAMERA end' when the picture stops\n"
+            "    'M'        microphone (two-way audio): open the audio ('4') of the call that is up for\n"
+            "               the viewer's voice arriving on STATION_MIC_IN (G.711 A-law, 8 kHz mono); with\n"
+            "               only a held ring, answer it. Never places a call of its own\n"
+            "    'Q'        microphone off: discard that voice until the next 'M' (the audio stays open)\n"
+            "    'V <address>'  camera: relay the call's video and sound to go2rtc at that address\n"
+            "               (rtsp://127.0.0.1:<port>/<name>, its own for this camera's stream), as RTP:\n"
+            "               H.264 as received and Opus (on the held ring with early media, on the\n"
+            "               call up, or on a camera call placed for it); answered with 'CAMERA ok|fail\n"
+            "               <why>', then 'CAMERA live' at the first keyframe and 'CAMERA end' when the\n"
+            "               picture stops\n"
             "  STATION_KEEPALIVE_MS: keep the call up this long after the last activity (min 500 ms).\n"
-            "  STATION_IDLE_SECONDS: the camera stops when no reader drains its FIFO this long (10).\n"
+            "  STATION_IDLE_SECONDS: the camera stops when it has had no viewer this long (10).\n"
             "  STATION_ANSWER_RING=1: hold a doorbell ring unanswered ('RING held' / 'RING gone');\n"
             "    an announcement or door press during it answers it.\n"
             "  STATION_OPEN_AUDIO_AT_START=1: open the audio on every camera call (the entrance sound;\n"
@@ -1030,12 +1061,11 @@ int main(int argc, char **argv) {
   g_idle_seconds = (int)env_ms("STATION_IDLE_SECONDS", 10);
   g_audio_at_start = getenv("STATION_OPEN_AUDIO_AT_START") != NULL;
   lp_talk_env = "STATION_AUDIO_IN";
-  lp_atap_adopt = 1; /* the camera FIFO can be named while a call is already up */
+  lp_mic_env = "STATION_MIC_IN";
 
   signal(SIGINT, on_sig);
   signal(SIGTERM, on_sig);
 
-  load_black_frame();
 
   LinphoneCoreCbs *cbs = linphone_factory_create_core_cbs(linphone_factory_get());
   linphone_core_cbs_set_call_state_changed(cbs, on_call_state);

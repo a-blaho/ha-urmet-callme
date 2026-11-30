@@ -24,9 +24,10 @@ one as a Home Assistant entity over MQTT.
 - **Doorbell events.** Each panel gets a `device_class: doorbell` **event** entity that fires when
   the panel rings, so automations can react (notify, turn on a camera, run a scene). Requires the
   indoor monitor set to "remote" (see the add-on docs). Notification only - the add-on never answers.
-- **Entrance camera streaming (optional).** One-way live video and audio from the cameras into Home
+- **Entrance camera streaming (optional).** Live video and audio from the cameras into Home
   Assistant, viewed with the WebRTC Camera card, with a "hang up" button per camera place. Off by
-  default; enable with `video: true`.
+  default; enable with `video: true`. Talking back from the card is experimental
+  (`two_way_audio: true`).
 - **2Voice support.** Non-Ipercom 2Voice systems open the door a different way (an in-call tone);
   when a 2Voice system is detected, door/gate unlock and a "ready" pre-warm button appear
   automatically - no option to set. With video on, door and gate work on the live camera call, and a
@@ -94,7 +95,8 @@ source is available from the upstreams below (and, for the Ubuntu packages, from
 mirrors):
 
 - **liblinphone / mediastreamer2 / ortp / belle-sip / bctoolbox** - GPLv3 - https://gitlab.linphone.org/BC/public
-- **FFmpeg** (built with **libx264**) - GPL (x264 is GPLv2+) - https://ffmpeg.org · https://www.videolan.org/developers/x264.html
+- **FFmpeg** (built with **libx264**; used for announcement clips only, not for the camera) - GPL (x264 is GPLv2+) - https://ffmpeg.org · https://www.videolan.org/developers/x264.html
+- **Opus** (libopus; the camera's sound on its way to the viewer) - BSD-3-Clause - https://opus-codec.org
 - **openh264** (Cisco) - BSD-2-Clause + patent grant - https://github.com/cisco/openh264
 - **go2rtc** - MIT - https://github.com/AlexxIT/go2rtc
 - **Node.js** and the npm dependencies in `urmet_callme/package.json`, plus the base image and its

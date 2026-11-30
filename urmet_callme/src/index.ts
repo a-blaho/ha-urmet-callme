@@ -7,9 +7,10 @@ import { Door } from "./ipercom.js";
 import { Go2rtcPorts } from "./go2rtc.js";
 import { startIngressServer } from "./ingress.js";
 import { logger, setLevel } from "./logger.js";
-import { MqttBridge } from "./mqtt.js";
+import { MicrophoneSwitch, MqttBridge } from "./mqtt.js";
 import { twoVoiceDoorRequests, twoVoiceGroupOf } from "./place.js";
 import { TwoVoiceDoor, TwoVoiceStation } from "./twoVoiceStation.js";
+import { sanitize } from "./util.js";
 import { VideoService } from "./video.js";
 
 const log = logger("main");
@@ -24,6 +25,8 @@ interface Config {
   doorbell: boolean;
   video: boolean;
   video2voiceAudio: boolean; // 2Voice camera: open the station's audio on every call (switch re-dials)
+  twoWayAudio: boolean; // with video: a viewer with a microphone can talk to the visitor (go2rtc backchannel)
+  micOpenAtStart: boolean; // Ipercom two-way audio: answer camera calls with the audio open; the switch only mutes
   door2voiceKeepaliveMs: number; // 2Voice: hold the call open this long for instant door-then-gate (0 = off)
   door2voicePrewarmHoldMs: number; // 2Voice: how long a "ready" (pre-warm) press keeps the call open
   announceOpenAudio: boolean; // 2Voice announcements: send the open-audio digit ('4') before the clip
@@ -90,6 +93,8 @@ async function loadConfig(): Promise<Config> {
     doorbell: o.doorbell ?? process.env.CALLME_DOORBELL !== "false",
     video: o.video ?? process.env.CALLME_VIDEO === "true",
     video2voiceAudio: o.video_2voice_audio ?? process.env.VIDEO_2VOICE_AUDIO === "true",
+    twoWayAudio: o.two_way_audio ?? process.env.TWO_WAY_AUDIO === "true",
+    micOpenAtStart: o.two_way_audio_open_at_start ?? process.env.TWO_WAY_AUDIO_OPEN_AT_START !== "false",
     door2voiceKeepaliveMs: Number(o.door_open_2voice_keepalive ?? 4) * 1000,
     door2voicePrewarmHoldMs:
       Number(o.door_open_2voice_prewarm_hold ?? 15) * 1000,
@@ -232,6 +237,7 @@ async function main() {
       audioAtStart: cfg.video2voiceAudio,
       // 2Voice video runs only on an account without Ipercom places (they share go2rtc; see below).
       video: cfg.video && !ipercomPlaces.length,
+      twoWayAudio: cfg.twoWayAudio,
     });
     log.info(
       `2Voice announcements enabled: TTS engine ${cfg.announceTtsEngine ?? "(first found)"}` +
@@ -289,6 +295,8 @@ async function main() {
   // wins when both families are present (a mixed account is rare; 2Voice-only accounts get 2Voice
   // video).
   let video: VideoService | undefined;
+  if (cfg.twoWayAudio && !cfg.video)
+    log.warn("two_way_audio needs video: true (the microphone rides the camera stream); ignoring it");
   if (cfg.video) {
     try {
       if (ipercomPlaces.length) {
@@ -299,8 +307,19 @@ async function main() {
           cfg.go2rtcPorts,
           cfg.announceMaxSeconds,
           cfg.announceIpercomDelayMs,
+          cfg.twoWayAudio,
+          cfg.micOpenAtStart,
         );
         if (await video.start()) {
+          if (cfg.twoWayAudio)
+            log.info(
+              cfg.micOpenAtStart
+                ? "two-way audio (Ipercom): camera calls are answered with their audio open, so the " +
+                    "microphone switch only unmutes and mutes (two_way_audio_open_at_start)"
+                : "two-way audio (Ipercom): camera calls are answered listen-only and their audio is " +
+                    "opened when a microphone is switched on, as in the Android app; a panel on old " +
+                    "firmware restarts its streams then (two_way_audio_open_at_start: false)",
+            );
           log.info(
             `Ipercom announcements enabled (one per camera, on its camera call): TTS engine ` +
               `${cfg.announceTtsEngine ?? "(first found)"}` +
@@ -342,6 +361,51 @@ async function main() {
       async (placeId) =>
         (await video?.hangup(placeId)) ?? twoVoice?.hangup(placeId) ?? false,
     );
+  }
+
+  // Two-way audio: a "… microphone" switch per camera. A card can then carry the microphone all the
+  // time and a dashboard button decides whether the panel hears it, with nothing reconnecting. Like
+  // the app's microphone button the switch is the camera call's: off when a call starts, off again
+  // when it ends, so there is nothing to remember here (micSwitch.ts; the services' setMicrophone).
+  if (cfg.twoWayAudio) {
+    const mics: MicrophoneSwitch[] = [];
+    if (video?.talkBack) {
+      const v = video;
+      for (const c of v.cameras()) {
+        mics.push({
+          uid: sanitize(`urmet_${c.placeId}_${c.topologicalCode}_microphone`),
+          name: c.name,
+          placeId: c.placeId,
+          deviceName: callme.places.find((x) => x.id === c.placeId)?.name ?? c.placeId,
+          model: "CallMe / Ipercom",
+          isOn: () => v.microphoneOn(c.index),
+          set: (on) => void v.setMicrophone(c.index, on),
+        });
+      }
+      v.onMicrophoneOff = () => bridge?.reportMicrophones();
+    } else if (!video && twoVoice?.talkBack) {
+      const tv = twoVoice;
+      for (const placeId of tv.placesServed()) {
+        const name = callme.places.find((x) => x.id === placeId)?.name ?? placeId;
+        mics.push({
+          uid: sanitize(`urmet_${placeId}_2voice_microphone`),
+          name,
+          placeId,
+          deviceName: name,
+          model: "CallMe / 2Voice",
+          isOn: () => tv.microphoneOn(placeId),
+          set: (on) => void tv.setMicrophone(placeId, on),
+        });
+      }
+      tv.onMicrophoneOff = () => bridge?.reportMicrophones();
+    }
+    if (mics.length) {
+      log.info(
+        `two-way audio: ${mics.length} microphone switch(es), each off until it is switched on ` +
+          `during a camera call and off again when that call ends`,
+      );
+      bridge?.publishMicrophones(mics);
+    }
   }
 
   // "Next camera" button per 2Voice place with video: a station with several entrance panels shows

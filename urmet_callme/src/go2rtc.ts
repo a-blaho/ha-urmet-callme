@@ -11,18 +11,23 @@
 //   - api.allow_paths: register ONLY the HTTP paths the card and the stream pages need. Every other
 //                      endpoint is simply never registered: no /api/config (config editor), no
 //                      /api/restart / /api/exit, no /api/log, no ffmpeg/onvif APIs.
-//   - exec.allow_paths: the exec source may run ONLY /app/stream.sh (exact match on argv[0]).
+//   - exec.allow_paths: the exec source may run ONLY /app/stream.sh (exact match on argv[0]), plus
+//                      /app/talk.sh when two-way audio is on.
 // Residual exposure is view-level: /api/streams stays reachable because the go2rtc stream list and
 // the card's stream pages need it, and it accepts PUT/DELETE, so a LAN client can add/remove streams
 // (a stream it adds is limited to the sources above) and edit the streams: section of the config
 // file. That is why the config is REWRITTEN from scratch on every (re)spawn (see Go2rtcProcess):
 // a tampered file never survives a restart.
+//
+// TWO-WAY AUDIO (the `two_way_audio` option) widens "view-level" to "talk-level": each stream gets a
+// second, backchannel source, so whoever can open a stream with a microphone can speak out of the
+// entrance panel (and thereby opens the call's audio, or answers a ring the camera is showing). No
+// authentication is possible here for the same reason as above, which is why it is opt-in.
 // These keys exist in go2rtc >= 1.9.x and unknown keys are silently ignored, so the Dockerfile pins
 // the go2rtc version: an unpinned "latest" could rename a key and quietly drop the hardening.
 import { ChildProcess, spawn } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { logger } from "./logger.js";
-import { camFifos } from "./util.js";
 
 const log = logger("go2rtc");
 
@@ -30,6 +35,14 @@ export const GO2RTC_CFG = "/tmp/go2rtc.yaml";
 /** The only binary go2rtc's exec source may run (the per-camera producer). Must match the path the
  *  Dockerfile copies stream.sh to. */
 export const STREAM_SCRIPT = "/app/stream.sh";
+/** The backchannel (two-way audio) program: go2rtc pipes the viewer's microphone into it. Allowed only
+ *  when a camera has a microphone FIFO. Must match the path the Dockerfile copies talk.sh to. */
+export const TALK_SCRIPT = "/app/talk.sh";
+/** What go2rtc asks the browser to send, and so what talk.sh receives on stdin: G.711 A-law, 8 kHz
+ *  mono, raw (the RTP payloads back to back). Every browser offers it, it is the codec the intercom
+ *  call itself uses, and the helpers decode it (video-recv/talkout.h MicIn). go2rtc does not transcode
+ *  a backchannel: a format the browser cannot send (s16le, 16 kHz) would silently never connect. */
+export const MIC_CODEC = "alaw/8000";
 const RESPAWN_MS = 3000;
 
 /** Ports the embedded go2rtc binds. Configurable so the add-on can coexist with a user's OWN go2rtc
@@ -55,11 +68,12 @@ export function webrtcListen(ports: Go2rtcPorts): string {
 
 // Modules the add-on needs, nothing else (see the header):
 //   api + ws   the HTTP API and its WebSocket endpoint (the card signals over api/ws)
-//   rtsp       the RTSP server: stream.sh's ffmpeg pushes each camera INTO go2rtc over it
-//              ({output}), and users may pull rtsp://host:8554/urmet_cam_<i>
+//   rtsp       the RTSP server: the media helper publishes each camera INTO go2rtc over it
+//              ({output}; video-recv/campub.h), and users may pull rtsp://host:8554/urmet_cam_<i>
 //   webrtc     what the card plays
 //   mp4, mjpeg the MSE / snapshot players of go2rtc's own stream pages (ingress panel)
-//   exec       the on-demand producer source (stream.sh)
+//   exec       the on-demand source: go2rtc runs stream.sh when a viewer comes, and that asks for the
+//              camera's call
 const MODULES = ["api", "ws", "rtsp", "webrtc", "mp4", "mjpeg", "exec"];
 // HTTP paths that get registered. "/" is go2rtc's static web UI (the ingress panel), "/api" its
 // version/info line (the UI fetches it), "/api/streams" the stream list, "/api/ws" the card's
@@ -75,35 +89,54 @@ const API_PATHS = [
 
 const yamlList = (xs: string[]) => `[${xs.map((x) => JSON.stringify(x)).join(", ")}]`;
 
+/** The microphone FIFO of a talk target (`key`: a sanitized place id, or a fixed word). talk.sh
+ *  re-checks this exact shape before writing (go2rtc's LAN API lets anyone choose its arguments), so
+ *  keep the two in step. */
+export const micFifo = (key: string) => `/tmp/urmet_mic_${key.replace(/[^a-zA-Z0-9_]/g, "_")}.alaw`;
+
 /** The full go2rtc config: one on-demand exec stream per camera (`urmet_cam_<i>`, so the dashboard
  *  setup is identical for both families) plus the hardening above.
- *  starttimeout: how long go2rtc waits for stream.sh's ffmpeg to connect back via RTSP before giving
- *  up with "exec: timeout" (default 30s). An active SWITCH to a second camera can exceed 30s (BYE +
- *  settle + the panel's slow post-teardown INVITE + keyframe warm-up), and the 2Voice path pays
- *  register + auto_insertion answer + warm-up, so 60s lets a slow start land instead of erroring. */
+ *  micFifos: two-way audio. Camera i with an entry gets a second source, a BACKCHANNEL: go2rtc starts
+ *  talk.sh when a viewer connects with a microphone (the card's `media: video,audio,microphone`) and
+ *  pipes that audio into it; a viewer without one never touches it. Empty = one-way, as before.
+ *  starttimeout: how long go2rtc waits for the media helper to connect back via RTSP, which it does
+ *  once the camera's call is up, before giving up with "exec: timeout" (default 30s). An active
+ *  SWITCH to a second camera can exceed 30s (BYE + settle + the panel's slow post-teardown INVITE),
+ *  and the 2Voice path pays register + auto_insertion answer, so 60s lets a slow start land instead
+ *  of erroring. */
 export function go2rtcConfig(
   cameras: number,
   callPort: number,
   ports: Go2rtcPorts,
-  debug = false, // add-on log_level debug: also surface the producers' stderr (ffmpeg warnings)
+  debug = false, // add-on log_level debug: also surface the scripts' stderr
+  micFifos: (string | undefined)[] = [],
 ): string {
-  // stream.sh argv: camera index, go2rtc's {output} RTSP URL, the control port, then the H.264 and PCM
-  // FIFOs it reads (named here, in util.camFifos, nowhere else).
+  // stream.sh argv: camera index, go2rtc's {output} RTSP URL (where the helper publishes), the control
+  // port. talk.sh argv: camera index, the control port, the microphone FIFO it writes.
   const streams: string[] = [];
+  let talk = false;
   for (let i = 0; i < cameras; i++) {
-    const f = camFifos(i);
+    const view = `"exec:${STREAM_SCRIPT} ${i} {output} ${callPort}#starttimeout=60"`;
+    const mic = micFifos[i];
+    if (!mic) {
+      streams.push(`  urmet_cam_${i}: ${view}`);
+      continue;
+    }
+    talk = true;
     streams.push(
-      `  urmet_cam_${i}: "exec:${STREAM_SCRIPT} ${i} {output} ${callPort} ${f.h264} ${f.pcm}#starttimeout=60"`,
+      `  urmet_cam_${i}:`,
+      `    - ${view}`,
+      `    - "exec:${TALK_SCRIPT} ${i} ${callPort} ${mic}#backchannel=1#audio=${MIC_CODEC}"`,
     );
   }
   return [
     `app: { modules: ${yamlList(MODULES)} }`,
     `api: { listen: ":${ports.api}", allow_paths: ${yamlList(API_PATHS)} }`,
-    `exec: { allow_paths: ${yamlList([STREAM_SCRIPT])} }`,
+    `exec: { allow_paths: ${yamlList(talk ? [STREAM_SCRIPT, TALK_SCRIPT] : [STREAM_SCRIPT])} }`,
     `rtsp: { listen: ":${ports.rtsp}" }`,
     webrtcListen(ports),
-    // go2rtc forwards an exec producer's stderr to its log ONLY when the exec module logs at debug;
-    // without this ffmpeg's own warnings (input EOF, encoder falling behind) are never seen.
+    // go2rtc forwards an exec source's stderr to its log ONLY when the exec module logs at debug;
+    // without this what stream.sh and talk.sh say (a refused argument, a refused call) is never seen.
     ...(debug ? ["log: { exec: debug }"] : []),
     "streams:",
     ...streams,

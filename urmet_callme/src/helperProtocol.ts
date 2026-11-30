@@ -10,7 +10,11 @@
 //   W       pre-warm: open the station call now, no tone                        -> no reply
 //   H       release: hang up the station call now (the camera stops with it)     -> no reply
 //   T       announcement: place/hold a call for a clip from the talk FIFO        -> no reply
-//   V <h264 fifo> <pcm fifo>  camera: tap the station call into those FIFOs  -> CAMERA ok|fail <why>
+//   M       microphone (two-way audio): open the audio of the call that is up for the viewer's voice
+//           on the microphone FIFO; with only a held ring, answer it             -> no reply
+//   Q       microphone off: discard that voice until the next M (the microphone switch); the call's
+//           audio stays open                                                     -> no reply
+//   V <go2rtc address>  camera: relay the station call's video and sound there  -> CAMERA ok|fail <why>
 // stdout machine lines:
 //   RESULT <1|2|N> ok|fail[ (reason)]   one per tone/switch command, in the order received
 //   RING held | RING gone               the helper holds / released a doorbell ring (*_ANSWER_RING)
@@ -19,8 +23,8 @@
 // Everything else on stdout is a log line to forward.
 // The 2Voice helper is video-recv/station.c (every command); the Ipercom receiver recv.c takes only
 // `T` (open the camera call's audio for a clip) and `R` (the same, answering the held doorbell ring),
-// which it answers on RECV_TALK_DONE_URL, not stdout, and `E` (show the held ring on the camera without
-// answering it: early media; no reply). It is otherwise driven by signals from video.ts.
+// which it answers on RECV_TALK_DONE_URL, not stdout, `E` (show the held ring on the camera without
+// answering it: early media; no reply), `M` and `Q`. It is otherwise driven by signals from video.ts.
 // Its stdout has one machine line of its own: RECV RING held <panel> | RECV RING gone.
 
 export const HelperCommand = {
@@ -31,6 +35,8 @@ export const HelperCommand = {
   PREWARM: "W",
   RELEASE: "H",
   TALK: "T",
+  MICROPHONE: "M",
+  MICROPHONE_OFF: "Q",
   TALK_ON_RING: "R", // recv only
   RING_PICTURE: "E", // recv only
   CAMERA: "V",
@@ -45,9 +51,10 @@ export function parseRecvRing(line: string): { held: boolean; panel: string } | 
 
 export type ToneDigit = "1" | "2" | "N";
 
-/** The `V <h264> <pcm>` command line (without the trailing newline). */
-export function cameraCommand(h264Fifo: string, pcmFifo: string): string {
-  return `${HelperCommand.CAMERA} ${h264Fifo} ${pcmFifo}`;
+/** The `V <address>` command line (without the trailing newline): relay the camera to go2rtc at this
+ *  address, its own for the camera's stream (cameraPipeline.ts publishAddress). */
+export function cameraCommand(address: string): string {
+  return `${HelperCommand.CAMERA} ${address}`;
 }
 
 /** The `RESULT <cmd> ok|fail` line the helpers print per command: door/gate tones '1'/'2' (the station helper

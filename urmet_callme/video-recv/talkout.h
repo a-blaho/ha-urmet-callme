@@ -18,6 +18,9 @@
  * station got a clip, but quiet / clipped / choppy". All of it runs on the mediastreamer ticker
  * thread; g_talk_active / g_talk_last_ms let the helper's main loop follow along.
  *
+ * The second input, at the end of this file, is the LIVE MICROPHONE of two-way audio (MicIn): the
+ * viewer's voice instead of a clip, from its own FIFO, with its own rules (nothing may queue up).
+ *
  * Header-only on purpose: each helper is a single-file build (see ../Dockerfile and CI).
  */
 #ifndef TALKOUT_H
@@ -30,10 +33,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
 
-#define TALK_GAP_MS 1000    /* no audio this long = the clip ended (shorter gaps are dropouts) */
+#define TALK_GAP_MS 1000   /* no audio this long = the clip ended (shorter gaps are dropouts) */
 #define TALK_REPORT_MS 1000 /* level line cadence while a clip plays */
 
 typedef void (*talk_log_fn)(const char *fmt, ...);
@@ -220,6 +224,284 @@ static void talkin_close(TalkIn *t, int rate, int nch) {
     close(t->fd);
     t->fd = -1;
     t->log("[%s] talk-out: stopped listening on %s\n", t->tag, t->path);
+    fflush(stdout);
+  }
+}
+
+/* ---- Live microphone (two-way audio) ----
+ * The viewer's microphone, for talking to the visitor the way the app does after its "open audio"
+ * button. go2rtc hands the browser's audio to ../talk.sh as raw G.711 A-law (8 kHz mono, one byte per
+ * sample: a codec every browser offers, and the one the call itself uses), and talk.sh copies it
+ * into the FIFO named here.
+ *
+ * Unlike a clip this is LIVE: whatever queues up is heard late for the rest of the call. A clip's
+ * writer is paced by the full pipe; a microphone is not, and audio piles up whenever the reader is
+ * not reading (the call's audio not open yet, a ticker stall, a network burst). So the reader keeps a
+ * small cushion against network jitter and DROPS the oldest audio beyond it. The cushion starts small
+ * and grows a step each time the queue runs dry, up to a limit: a steady LAN connection keeps the
+ * delay minimal, a jittery one trades a little delay for fewer gaps. A clip from the talk FIFO wins
+ * while it plays: the microphone is dropped meanwhile, not delayed.
+ *
+ * Opened and closed with the call's audio graph, like the talk FIFO: talk.sh blocks in its open()
+ * until the graph is up, and gets EPIPE once the call is over, so go2rtc starts it again for the next
+ * call. g_mic_active lets the helper's main loop see that the call is in use. */
+#define MIC_PREBUF_MS 60      /* the cushion a session starts with: after running dry, this much */
+                              /* queues up before playing again */
+#define MIC_PREBUF_STEP_MS 20 /* each time the queue runs dry mid-session the cushion grows by this */
+#define MIC_PREBUF_MAX_MS 160 /* ...up to this */
+#define MIC_SLACK_MS 180      /* queued beyond cushion + this is latency: drop down to the cushion */
+#define MIC_IDLE_MS 2000      /* no microphone audio this long = the session is over */
+#define MIC_REPORT_MS 10000 /* level line cadence while a session is on */
+#define MIC_RATE 8000       /* G.711: samples (= A-law bytes) per second */
+
+static volatile int g_mic_active = 0; /* microphone audio is arriving on this call */
+/* The microphone switch is off ('Q' on the helper's stdin, cleared by 'M'): what arrives is thrown
+ * away instead of played, like the app's mute button after its open-audio one. The viewer's stream
+ * and the call's audio stay as they are, so switching back on is instant. Set by the main loop. */
+static volatile int g_mic_muted = 0;
+
+/* G.711 A-law -> 16-bit linear (ITU-T G.711; the classic table-free expansion). */
+static int16_t mic_alaw_to_s16(uint8_t a) {
+  a ^= 0x55;
+  int t = (a & 0x0F) << 4;
+  const int seg = (a & 0x70) >> 4;
+  if (seg == 0) t += 8;
+  else t = (t + 0x108) << (seg - 1);
+  return (int16_t)((a & 0x80) ? t : -t);
+}
+
+
+typedef struct {
+  int fd;
+  const char *tag;
+  talk_log_fn log;
+  char path[256];
+  long long opened_at; /* graph start (FIFO opened) */
+  int active;          /* a session is on (audio arrived within MIC_IDLE_MS) */
+  int playing;         /* the cushion is filled: reading. 0 = waiting for it to queue up */
+  int prebuf_ms;       /* the cushion now (MIC_PREBUF_MS .. MIC_PREBUF_MAX_MS) */
+  long long start, last_audio, last_report;
+  long long samples;   /* played this session */
+  long long dropped;   /* dropped as backlog */
+  long long muted;     /* dropped while a clip played, or while switched off */
+  long underruns;      /* times the queue ran dry mid-session */
+  int peak;            /* |sample| max this session */
+  /* Format check. Nothing in the bytes says which G.711 law they are; the reader trusts that go2rtc
+   * got the A-law it asked the browser for. Read with the wrong law, sound stays intelligible but
+   * harsh, which is easy to mistake for "the intercom sounds like that". The laws can be told apart
+   * by the level that occurs most: in any microphone session with a quiet moment it is the lowest
+   * one, and the lowest mu-law codes are, read as A-law, a narrow band around 2.6% of full scale
+   * (magnitude codes 0x28-0x2F) where no real signal has its peak. A histogram of the A-law magnitude
+   * codes is kept per session, and one whose most common code sits in that band says so in the log. */
+  long level_hist[128];
+  int law_warned;
+  int win_peak;        /* per-report window */
+  double win_sumabs;
+  long win_samp;
+} MicIn;
+
+static void micin_init(MicIn *m, const char *tag, talk_log_fn log) {
+  memset(m, 0, sizeof *m);
+  m->fd = -1;
+  m->tag = tag;
+  m->log = log;
+  m->prebuf_ms = MIC_PREBUF_MS;
+}
+
+/* Read and throw away up to n bytes; returns how many went. */
+static size_t micin_discard(int fd, size_t n) {
+  uint8_t junk[1024];
+  size_t done = 0;
+  while (done < n) {
+    const size_t ask = n - done < sizeof junk ? n - done : sizeof junk;
+    const ssize_t r = read(fd, junk, ask);
+    if (r <= 0) break;
+    done += (size_t)r;
+  }
+  return done;
+}
+
+/* Open the FIFO named by env var `env` (NULL/unset/empty = no two-way audio). */
+static void micin_open(MicIn *m, const char *env, int rate, int nch) {
+  const char *p = env ? getenv(env) : NULL;
+  m->opened_at = talk_now_ms();
+  if (!p || !*p) return;
+  snprintf(m->path, sizeof m->path, "%s", p);
+  if (rate != MIC_RATE || nch != 1) {
+    m->log("[%s] microphone: this call's audio is %d Hz, %d ch, not G.711's 8 kHz mono -- "
+           "two-way audio is off on it\n", m->tag, rate, nch);
+    fflush(stdout);
+    return;
+  }
+  m->fd = open(m->path, O_RDWR | O_NONBLOCK);
+  if (m->fd < 0) {
+    m->log("[%s] microphone: cannot open %s (%s) -- two-way audio is off on this call\n", m->tag,
+           m->path, strerror(errno));
+    fflush(stdout);
+    return;
+  }
+  micin_discard(m->fd, 1 << 20); /* nothing written before this call's audio existed may play on it */
+  m->log("[%s] microphone: listening on %s (G.711 A-law, 8 kHz mono)\n", m->tag, m->path);
+  fflush(stdout);
+}
+
+/* The format check (see MicIn.level_hist): the session's most common A-law magnitude code. */
+static int micin_common_level(const MicIn *m) {
+  int best = 0;
+  for (int c = 1; c < 128; c++)
+    if (m->level_hist[c] > m->level_hist[best]) best = c;
+  return best;
+}
+
+/* ...and what it says: "A-law" (the quietest levels lead, as they should), "mu-law" (the band the
+ * quietest mu-law codes land in leads), or "" (neither: a session with no quiet moment in it). */
+static const char *micin_law_seen(const MicIn *m) {
+  const int c = micin_common_level(m);
+  return c < 0x08 ? "A-law" : (c >= 0x28 && c <= 0x2F) ? "mu-law" : "";
+}
+
+/* Warn once per session when the audio is plainly mu-law. */
+static void micin_check_law(MicIn *m) {
+  if (m->law_warned || m->samples < MIC_RATE || strcmp(micin_law_seen(m), "mu-law") != 0) return;
+  m->law_warned = 1;
+  m->log("[%s] microphone: FORMAT MISMATCH -- the most common level in this audio is A-law code "
+         "0x%02X, which is where SILENCE lands when mu-law is read as A-law: the browser is sending "
+         "the other G.711 law than go2rtc was asked for, and the panel plays it distorted. Please "
+         "report this line.\n", m->tag, micin_common_level(m));
+  fflush(stdout);
+}
+
+static void micin_end(MicIn *m, const char *why) {
+  if (!m->active) return;
+  micin_check_law(m);
+  m->log("[%s] microphone: session over (%s): %lld ms of audio in %lld ms; peak %d%% of full scale; "
+         "%ld underruns (jitter cushion ended at %d ms), %lld ms dropped as backlog, %lld ms muted "
+         "(switched off, or an announcement playing)\n",
+         m->tag, why, m->samples * 1000 / MIC_RATE, m->last_audio - m->start + 20, talk_pct(m->peak),
+         m->underruns, m->prebuf_ms, m->dropped * 1000 / MIC_RATE, m->muted * 1000 / MIC_RATE);
+  if (m->samples > 0) {
+    const char *law = micin_law_seen(m);
+    m->log("[%s] microphone: format check: most common level code 0x%02X -> %s\n", m->tag,
+           micin_common_level(m),
+           m->law_warned ? "mu-law, MISMATCH (see above)"
+           : !strcmp(law, "A-law") ? "A-law, as asked for"
+           : !strcmp(law, "mu-law") ? "looks like mu-law, too little audio to be sure"
+                                    : "cannot tell (no quiet moment in this session)");
+  }
+  if (m->samples > MIC_RATE && m->peak < 656) /* over a second of it, peak < 2% */
+    m->log("[%s] microphone: only silence arrived (peak under 2%%) -- is the browser's microphone "
+           "muted, or the wrong input selected?\n", m->tag);
+  fflush(stdout);
+  m->active = 0;
+  m->playing = 0;
+  g_mic_active = 0;
+}
+
+/* Overlay this block (s16le, already zero-filled or holding a clip) with microphone audio, if a
+ * session is on. `clip_playing`: an announcement has the call; the microphone is dropped meanwhile,
+ * as it is while switched off (g_mic_muted). */
+static void micin_fill(MicIn *m, uint8_t *buf, size_t bytes, int clip_playing) {
+  if (m->fd < 0) return;
+  if (g_mic_muted) clip_playing = 1; /* same handling: drop it, leave the block alone */
+  const long long now = talk_now_ms();
+  const size_t want = bytes / 2; /* samples in this block = A-law bytes to read */
+  int q = 0;
+  if (ioctl(m->fd, FIONREAD, &q) < 0 || q < 0) q = 0;
+  size_t queued = (size_t)q;
+  size_t taken = 0; /* bytes that left the FIFO in this block: the sign that audio is arriving */
+
+  const size_t cushion = (size_t)m->prebuf_ms * MIC_RATE / 1000;
+  size_t drop = 0;
+  if (clip_playing) drop = queued;
+  else if (queued > cushion + (size_t)MIC_SLACK_MS * MIC_RATE / 1000) drop = queued - cushion;
+  if (drop) {
+    const size_t d = micin_discard(m->fd, drop);
+    queued -= d;
+    taken += d;
+    if (clip_playing) m->muted += (long long)d;
+    else m->dropped += (long long)d;
+  }
+
+  uint8_t a[1024];
+  size_t got = 0;
+  if (clip_playing) m->playing = 0; /* start from a fresh cushion when the clip is over */
+  else if (want > 0 && want <= sizeof a) {
+    if (!m->playing && queued >= cushion && queued >= want) m->playing = 1;
+    if (m->playing) {
+      if (queued >= want) {
+        const ssize_t n = read(m->fd, a, want);
+        if (n > 0) got = (size_t)n;
+      } else {
+        m->playing = 0; /* ran dry: silence until the cushion is back, a bigger one from now on */
+        if (m->active) {
+          m->underruns++;
+          if (m->prebuf_ms < MIC_PREBUF_MAX_MS) m->prebuf_ms += MIC_PREBUF_STEP_MS;
+        }
+      }
+    }
+  }
+  taken += got;
+
+  if (taken > 0) {
+    if (!m->active) {
+      m->active = 1;
+      m->start = m->last_report = now;
+      m->samples = m->dropped = m->muted = 0;
+      m->underruns = 0;
+      m->prebuf_ms = MIC_PREBUF_MS;
+      memset(m->level_hist, 0, sizeof m->level_hist);
+      m->law_warned = 0;
+      m->peak = m->win_peak = 0;
+      m->win_sumabs = 0;
+      m->win_samp = 0;
+      if (clip_playing) m->muted = (long long)taken;
+      else m->dropped = (long long)(taken - got);
+      g_mic_active = 1;
+      m->log("[%s] microphone: audio arriving, %lld ms after this call's audio began\n", m->tag,
+             now - m->opened_at);
+      fflush(stdout);
+    }
+    m->last_audio = now;
+  } else if (m->active && now - m->last_audio >= MIC_IDLE_MS) {
+    micin_end(m, "no more audio from the browser");
+    return;
+  }
+  if (!got) return;
+
+  int16_t *out = (int16_t *)buf;
+  for (size_t i = 0; i < got; i++) {
+    const int16_t s = mic_alaw_to_s16(a[i]);
+    out[i] = s;
+    m->level_hist[(a[i] ^ 0x55) & 0x7F]++;
+    const int v = s < 0 ? -(int)s : s;
+    if (v > m->peak) m->peak = v;
+    if (v > m->win_peak) m->win_peak = v;
+    m->win_sumabs += v;
+  }
+  m->samples += (long long)got;
+  m->win_samp += (long)got;
+  if (now - m->last_report >= MIC_REPORT_MS) {
+    micin_check_law(m);
+    m->log("[%s] microphone: +%llds talking: peak %d%%, avg %d%%; so far %ld underruns, %lld ms "
+           "dropped as backlog\n",
+           m->tag, (now - m->start) / 1000, talk_pct(m->win_peak),
+           m->win_samp ? talk_pct((int)(m->win_sumabs / m->win_samp)) : 0, m->underruns,
+           m->dropped * 1000 / MIC_RATE);
+    fflush(stdout);
+    m->last_report = now;
+    m->win_peak = 0;
+    m->win_sumabs = 0;
+    m->win_samp = 0;
+  }
+}
+
+/* The call's audio graph stopped: close the FIFO (talk.sh, still writing, gets EPIPE). */
+static void micin_close(MicIn *m) {
+  micin_end(m, "the call's audio stopped");
+  if (m->fd >= 0) {
+    close(m->fd);
+    m->fd = -1;
+    m->log("[%s] microphone: stopped listening on %s\n", m->tag, m->path);
     fflush(stdout);
   }
 }

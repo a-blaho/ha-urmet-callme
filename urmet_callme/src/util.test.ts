@@ -1,11 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { camFifos, sanitize, sipUri, stableUuid } from "./util.js";
-
-test("camFifos names the pair stream.sh is handed for camera i", () => {
-  assert.deepEqual(camFifos(0), { h264: "/tmp/urmet_cam_0.h264", pcm: "/tmp/urmet_cam_0.pcm" });
-  assert.deepEqual(camFifos(3), { h264: "/tmp/urmet_cam_3.h264", pcm: "/tmp/urmet_cam_3.pcm" });
-});
+import { sanitize, sipUri, stableUuid } from "./util.js";
 
 test("sanitize keeps [A-Za-z0-9_] and replaces the rest", () => {
   assert.equal(sanitize("urmet_ab-12.x@y z"), "urmet_ab_12_x_y_z");

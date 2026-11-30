@@ -1,12 +1,14 @@
 // Ipercom video service (optional; enabled by the `video` add-on option). ONE shared camera account,
 // ONE `recv` (embedded liblinphone), ONE video call at a time:
 //   - one shared dedicated SIP account B and one `recv` for ALL cameras
-//   - recv registers B, auto-answers the current camera's INVITE, and taps the received H.264 (no
-//     re-encode) + PCM to that camera's FIFO pair (it reads which pair from a control file per call)
-//   - go2rtc serves one on-demand stream per camera, each reading its own FIFOs (stream.sh)
-//   - GET /call?cam=<i> places the call (shared account A -> camera i, routed to account B via the
-//     split-account trick), actively switching if another camera holds the single slot;
-//     /hangup?cam=<i> ends it (in-dialog SIP BYE from recv)
+//   - recv registers B, auto-answers the current camera's INVITE, and relays the received H.264 and
+//     sound to go2rtc as two independent RTP streams, as the official app plays them (nothing is
+//     transcoded; video-recv/campub.h). Where to: the address in a control file, written per call
+//   - go2rtc serves one on-demand stream per camera: for a viewer it runs stream.sh, which asks
+//     GET /call?cam=<i>&out=<go2rtc's address for that stream>
+//   - /call places the call (shared account A -> camera i, routed to account B via the split-account
+//     trick), actively switching if another camera holds the single slot; /hangup?cam=<i> ends it
+//     (in-dialog SIP BYE from recv)
 //   - announcements (issue #24): startTalk(i) gets camera i's call up (switching if another camera
 //     holds the slot), then a 'T' on recv's stdin opens its audio with a re-INVITE like the app's
 //     Ipercom "open audio" and recv plays the clip from TALK_FIFO; the slot is held until recv pings
@@ -15,6 +17,15 @@
 //     doorbell accounts and holds a ring ("RECV RING held <panel>"); an announcement to that panel
 //     goes out on the ring itself: 'R' answers it like the app does. Opening the camera of the ringing
 //     panel shows the ring without answering it ('E', early media), so the phones keep ringing
+//   - two-way audio (the `two_way_audio` option): each go2rtc stream has a backchannel source, talk.sh,
+//     which go2rtc starts when a viewer connects with a microphone. It asks GET /talk?cam=<i>. Whether
+//     the panel hears it is the camera's microphone switch, which is the call's, like the app's
+//     microphone button: off when a call starts, off again when it ends (setMicrophone). Switched on,
+//     an 'M' on recv's stdin lets the microphone through on the camera call being viewed (opening its
+//     audio first, the same way an announcement does, if the call was answered listen-only; or
+//     answering the ring the camera is showing, as the app's answer button) and recv plays what
+//     talk.sh copies into MIC_FIFO. Unlike an announcement it never places or switches a call: talking
+//     rides the view
 //
 // The door station serves ~one video call at a time, so switching cameras BYEs the current call then
 // re-calls on the same account. With a SEPARATE account per camera, switching cost ~30-40s because the
@@ -22,31 +33,32 @@
 // frees instantly. The panel also can't reliably serve two concurrent streams anyway.
 import { ChildProcess, spawn } from "node:child_process";
 import type { TalkTarget } from "./announce.js";
+import { micVerdict } from "./micSwitch.js";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import type { Server } from "node:http";
 import { CallMe } from "./callme.js";
-import { listenControl, makeFifos, type ControlHandler } from "./cameraPipeline.js";
-import { Go2rtcPorts, Go2rtcProcess, go2rtcConfig } from "./go2rtc.js";
+import { listenControl, makeFifos, publishAddress, type ControlHandler } from "./cameraPipeline.js";
+import { Go2rtcPorts, Go2rtcProcess, go2rtcConfig, micFifo } from "./go2rtc.js";
 import { AvailableDevice } from "./ipercom.js";
 import { isDebug, logger } from "./logger.js";
 import { HelperCommand, parseRecvRing } from "./helperProtocol.js";
 import { isAlive, waitForExit } from "./proc.js";
-import { camFifos, canonTopo, stableUuid } from "./util.js";
+import { canonTopo, stableUuid } from "./util.js";
 
 const log = logger("video");
 
-// How long recv keeps a call alive after its FIFO stops being drained (viewer gone) before it hangs
-// up. This clock only starts once streaming actually begins (recv.c starts it at the first keyframe,
-// not at "streams running"), so it measures a genuine reader gap, not startup. Long enough to (a) let
-// a viewer attach and start pulling after the keyframe, and (b) ride out a go2rtc/WebRTC reconnect
-// blip. The call is freed promptly on close by /hangup anyway; this idle is just the backstop.
+// How long recv keeps a call alive after its last viewer left (go2rtc then closes the stream recv
+// publishes) before it hangs up. Long enough to ride out a go2rtc/WebRTC reconnect blip and to let a
+// viewer who comes straight back find the call still up (the instant flip-back). For a call nobody
+// watches the clock starts when the picture does.
 const RECV_IDLE_SECONDS = 10;
 // The shared account B, persisted in HA's add-on storage so we reuse it across restarts instead of
 // minting (and orphaning) a fresh cloud account every start. Delete it to force a fresh account.
 const ACCOUNTS_FILE = "/data/video_accounts.json";
-// The recv reads its per-call output FIFO paths from here (line 0 = H.264, line 1 = PCM). The control
-// plane writes this BEFORE placing each call, so the single shared recv taps whichever camera is
-// currently being viewed. See h264tap.h read_target_line().
+// recv reads from here where the camera it is about to answer for goes: go2rtc's address for that
+// camera's stream, as the viewer's /call brought it (empty = no viewer, e.g. a call placed for an
+// announcement). Written BEFORE each call is placed, and again when a viewer comes back to a call
+// still up. See recv.c camera_target().
 const TARGET_FILE = "/tmp/recv_target";
 // After an active switch displaces a camera, ignore that camera's own /call for this long, so two
 // simultaneously-visible cards can't ping-pong the single slot back and forth.
@@ -63,6 +75,10 @@ const BUSY_WAIT_MS = 8000;
 const STOP_WAIT_MS = 2500;
 // The one announcement FIFO: recv serves one call at a time, so one clip at a time (announce.ts).
 export const TALK_FIFO = "/tmp/urmet_ipercom_talk.pcm";
+// The one microphone FIFO (two-way audio): talk.sh writes the viewer's microphone into it and recv
+// plays it on the call. One for all cameras, like TALK_FIFO: /talk only lets the camera that holds the
+// call in, and recv reads it only on a call whose audio that request opened.
+export const MIC_FIFO = micFifo("ipercom");
 // Backstop for the announcement's hold on the slot if recv's /talkdone ping never comes: recv's own
 // limits (20 s for the call + 25 s for the clip to start) plus the longest clip, with room to spare.
 const TALK_HOLD_MARGIN_MS = 60000;
@@ -79,8 +95,6 @@ interface StoredAccount {
 interface Cam {
   placeId: string; // the IPERCOM place this camera belongs to (its gateway takes the call)
   dev: AvailableDevice;
-  fifo: string; // per-camera Annex-B (H.264) FIFO
-  afifo: string; // per-camera audio FIFO (raw PCM s16le 8k mono; recv forces G.711)
 }
 
 /** THE one call, as far as the control plane knows it:
@@ -93,8 +107,12 @@ interface Call {
   state: "requested" | "live" | "ended";
   placedAt: number; // epoch ms the call_device_req went out (timing in the logs)
   retried: boolean; // the no-INVITE watchdog already re-requested this call once
+  out: string; // go2rtc's address for the stream of the viewer it serves ("" = none: an announcement's call)
   ringView?: boolean; // not a call of ours: the held doorbell ring, shown with early media. No dialog
   // to BYE and no gateway request to cancel; it ends with the ring ("RECV RING gone").
+  mic?: boolean; // two-way audio: this camera's microphone switch is on. It is the call's, like the
+  // app's microphone button: a call starts without it and takes it along when it goes, and a viewer
+  // who finds the call still up starts without it too (micGone).
   busyTimer?: ReturnType<typeof setTimeout>; // the no-INVITE watchdog
 }
 
@@ -117,6 +135,9 @@ export class VideoService {
   private talking: { cam: number; seq: number; timer: ReturnType<typeof setTimeout> } | null = null;
   private talkSeq = 0;
   private ringPanel: string | null = null; // the panel whose doorbell ring recv holds (its SIP user)
+  /** Two-way audio: camera i's microphone switch went off without a command, with its call (micGone).
+   *  Whoever shows the switch sets this. */
+  onMicrophoneOff?: (i: number) => void;
   private endWaiters: Array<() => void> = []; // cancel()s waiting for recv's /ended ping
   private opChain: Promise<unknown> = Promise.resolve(); // serializes call/cancel (see serialize)
   private stopping = false;
@@ -130,6 +151,8 @@ export class VideoService {
     private ports: Go2rtcPorts,
     private talkMaxSeconds = 30, // announce_max_seconds: sizes the announcement's hold backstop
     private talkWarmupMs = 0, // announce_ipercom_delay: silence before the clip (the speaker comes on late)
+    private twoWayAudio = false, // two_way_audio: a backchannel per stream for the viewer's microphone
+    private micOpenAtStart = false, // two_way_audio_open_at_start: answer with the audio open, the switch only mutes
   ) {}
 
   async start(): Promise<boolean> {
@@ -184,22 +207,31 @@ export class VideoService {
     this.sharedBUri = `sip:${a.username}@${realm}`;
     log.info(`shared camera account B: ${reuse ? "reused" : "created"}`);
 
-    for (let i = 0; i < found.length; i++) {
-      const f = camFifos(i);
-      this.cams.push({ placeId: found[i].placeId, dev: found[i].dev, fifo: f.h264, afifo: f.pcm });
-    }
+    for (const f of found) this.cams.push({ placeId: f.placeId, dev: f.dev });
     log.info(`cameras: ${this.cams.map((c, i) => `[${i}] ${c.dev.name} (place ${c.placeId})`).join(", ")}`);
     // Bind the control endpoint FIRST so its (ephemeral) port is known before recv/go2rtc use it.
     await this.serveCallEndpoint();
+    // The microphone FIFO is made ONCE, not per recv spawn: a talk.sh waiting in open() on it must
+    // find the same FIFO when a respawned recv opens it (recv discards what queued up meanwhile).
+    if (this.twoWayAudio) {
+      try {
+        makeFifos(MIC_FIFO);
+      } catch (e) {
+        log.warn(`microphone FIFO not created (${(e as Error).message}); two-way audio is off`);
+        this.twoWayAudio = false;
+      }
+    }
     this.spawnRecv(a.password);
 
     // go2rtc: one on-demand stream per camera, hardened config (see go2rtc.ts), auto-respawned.
+    const mics = this.twoWayAudio ? this.cams.map(() => MIC_FIFO) : [];
     this.go2rtc = new Go2rtcProcess(() =>
-      go2rtcConfig(this.cams.length, this.callPort, this.ports, isDebug()),
+      go2rtcConfig(this.cams.length, this.callPort, this.ports, isDebug(), mics),
     );
     this.go2rtc.start();
     log.info(
-      `video ready: go2rtc api :${this.ports.api}, rtsp :${this.ports.rtsp}, webrtc :${this.ports.webrtc}; control :${this.callPort}; ${this.cams.length} camera(s)`,
+      `video ready: go2rtc api :${this.ports.api}, rtsp :${this.ports.rtsp}, webrtc :${this.ports.webrtc}; control :${this.callPort}; ${this.cams.length} camera(s)` +
+        (this.twoWayAudio ? "; two-way audio on (a viewer with a microphone can talk)" : ""),
     );
     return true;
   }
@@ -221,13 +253,11 @@ export class VideoService {
   }
 
   // The SINGLE media receiver, registered as the shared account. It answers whatever camera call the
-  // control plane places and taps it to the FIFO pair named in TARGET_FILE (set by placeCall before
+  // control plane places and relays it to the go2rtc address in TARGET_FILE (set by placeCall before
   // each call). recv's /hangup, /connected and /ended pings carry no cam index -> the handler
   // resolves them to the current holder.
   private spawnRecv(pass: string) {
     if (this.stopping) return; // don't resurrect while shutting down
-    // (Re)create every camera's FIFO pair; only the currently-targeted pair is written to.
-    for (const cam of this.cams) makeFifos(cam.fifo, cam.afifo);
     try {
       makeFifos(TALK_FIFO);
     } catch (e) {
@@ -236,14 +266,14 @@ export class VideoService {
     this.talkSeq = 0; // a fresh recv counts its 'T's from zero
     this.onRecvRing(null); // a fresh recv holds no ring
     this.clearTalk();
-    this.writeTarget(0); // default target before the first placeCall
+    this.writeTarget(""); // nothing to publish before the first placeCall
     const dataDir = `/tmp/lp_shared/`; // trailing slash: liblinphone appends the db filename
     mkdirSync(dataDir, { recursive: true });
     this.recv = spawn("recv", [this.sharedBUser, pass], {
       env: {
         ...process.env,
         SIP_REALM: this.callme.realm,
-        RECV_TARGET_FILE: TARGET_FILE, // per-call output FIFOs (line 0 = H.264, line 1 = PCM)
+        RECV_TARGET_FILE: TARGET_FILE, // where the camera being viewed is published (go2rtc's address)
         RECV_DATA_DIR: dataDir,
         // Stable instance id: this single recv registers account B across respawns/camera switches;
         // without it each restart would leave a stale binding on B (see util.stableUuid).
@@ -254,6 +284,9 @@ export class VideoService {
         RECV_ENDED_URL: `http://127.0.0.1:${this.callPort}/ended`, // dialog over -> a switch may re-call
         RECV_IDLE_SECONDS: String(RECV_IDLE_SECONDS),
         RECV_AUDIO_IN: TALK_FIFO, // announcements: the clip recv plays into the call
+        ...(this.twoWayAudio ? { RECV_MIC_IN: MIC_FIFO } : {}), // two-way audio: the viewer's microphone
+        // two_way_audio_open_at_start: the camera call is answered with its audio open (recv.c has the why)
+        ...(this.twoWayAudio && this.micOpenAtStart ? { RECV_AUDIO_OPEN: "1" } : {}),
         RECV_TALK_WARMUP_MS: String(this.talkWarmupMs),
         RECV_RING_ACCOUNTS: this.ringAccounts(),
         RECV_TALK_DONE_URL: `http://127.0.0.1:${this.callPort}/talkdone`,
@@ -278,6 +311,7 @@ export class VideoService {
     this.recv.stdin?.on("error", () => {}); // EPIPE when recv dies; its exit handler respawns it
     this.recv.on("exit", (code) => {
       if (this.stopping) return;
+      this.micGone(this.call); // whatever call it held went with it
       log.warn(`recv exited (code ${code}); respawning in 3s`);
       setTimeout(() => this.spawnRecv(pass), 3000);
     });
@@ -295,6 +329,7 @@ export class VideoService {
       if (!call?.ringView) return;
       // The picture ended with the ring. A viewer still there reconnects to a normal camera call.
       log.info(`camera ${this.camName(call.cam)}: the ring is over, and its picture with it`);
+      this.micGone(call);
       this.call = null;
       if (this.holder === call.cam) this.holder = null;
       return;
@@ -302,7 +337,7 @@ export class VideoService {
     // The doorbell event can reach a camera request ahead of this line: such a request went to a panel
     // that ignores it. Show the ring instead (placeCall cancels the request first).
     if (call?.state === "requested" && !call.ringView && this.ringFrom(call.cam) && this.holder === call.cam)
-      this.serialize(() => this.placeCall(call.cam)).catch((e) =>
+      this.serialize(() => this.placeCall(call.cam, call.out)).catch((e) =>
         log.error(`video call ${this.camName(call.cam)} failed: ${(e as Error).message}`),
       );
   }
@@ -318,11 +353,12 @@ export class VideoService {
       .join("\n");
   }
 
-  // Point recv at camera i's FIFOs for its NEXT answered call. recv re-reads this when it builds the
-  // per-call tap, so writing it before placeCall routes the shared receiver to the right stream.
-  private writeTarget(i: number) {
+  // Tell recv where the camera it is about to answer for goes: `out`, go2rtc's address for the stream a
+  // viewer is waiting on ("" = nobody is: recv then publishes nothing). recv reads this when the
+  // call's media comes up, and again on SIGUSR2.
+  private writeTarget(out: string) {
     try {
-      writeFileSync(TARGET_FILE, `${this.cams[i].fifo}\n${this.cams[i].afifo}\n`);
+      writeFileSync(TARGET_FILE, `${out}\n`);
     } catch (e) {
       log.warn(`could not write recv target (${(e as Error).message})`);
     }
@@ -348,7 +384,7 @@ export class VideoService {
   // /connected) within the window, the panel silently withheld the INVITE -- which is how a busy
   // camera (or a monitor not set to "remote") manifests; there's no error message from the panel. A
   // healthy panel answers in ~1-2 s (measured), so BUSY_WAIT_MS is generous. The FIRST expiry retries
-  // once: the slot is still ours and the viewer (go2rtc's exec) is still waiting on the FIFO, so a
+  // once: the slot is still ours and the viewer (go2rtc's exec) is still waiting for its stream, so a
   // fresh call_device_req (after a gateway cancel of the ringing one) turns a transient "busy" -- e.g.
   // the Urmet app briefly held the camera -- into a ~10 s recovery instead of the viewer sitting
   // black until go2rtc's 60 s producer timeout. The second expiry gives up and frees the slot so the
@@ -368,7 +404,7 @@ export class VideoService {
       if (retry) {
         call.retried = true;
         // placeCall() cancels the ringing attempt at the gateway (never connected) and re-calls.
-        this.serialize(() => this.placeCall(i)).catch((e) =>
+        this.serialize(() => this.placeCall(i, call.out)).catch((e) =>
           log.error(`video retry ${this.camName(i)} failed: ${(e as Error).message}`),
         );
         return;
@@ -376,6 +412,7 @@ export class VideoService {
       // This camera claimed the single slot but never streamed (dead/busy) - free it so another camera
       // can be viewed instead of being blocked behind a camera that isn't working. The requested call
       // stays on record so the next placeCall cancels it at the gateway first.
+      this.micGone(call);
       if (this.holder === i) this.holder = null;
     }, BUSY_WAIT_MS);
   }
@@ -398,6 +435,7 @@ export class VideoService {
     const call = this.call;
     if (!this.cams[i] || !call || call.cam !== i) return; // stale hangup for a camera that isn't current
     this.clearBusyTimer(call);
+    this.micGone(call); // also when placeCall re-calls the same camera: a new call starts without it
     if (call.ringView) {
       // The ring keeps ringing: only our interest in its picture ends.
       this.call = null;
@@ -504,11 +542,16 @@ export class VideoService {
       log.info(`announcement: ${this.camName(i)} is ringing -> answering the doorbell call`);
       const old = this.call;
       this.clearBusyTimer(old);
+      this.micGone(old);
       if (old && !old.ringView && old.state === "requested")
         void this.callme.cancelCall(this.optsFor(old.cam), this.cams[old.cam].placeId).catch(() => {});
       this.ringPanel = null; // recv answers it now ("RECV RING gone" follows)
-      if (!old?.ringView) this.writeTarget(i); // the ring's FIFOs are set already when it is on view
-      this.call = { cam: i, state: "requested", placedAt: Date.now(), retried: false };
+      // A viewer of THIS camera keeps getting it: one whose ring is on view (the stream belongs to recv,
+      // not to the ring's media), or one still waiting for a camera call that this ring made pointless.
+      // Nobody watching -> nothing is published.
+      const out = old?.cam === i ? old.out : "";
+      if (!old?.ringView) this.writeTarget(out);
+      this.call = { cam: i, state: "requested", placedAt: Date.now(), retried: false, out };
       this.recv!.stdin!.write(HelperCommand.TALK_ON_RING + "\n");
       this.holdTalk(i, ++this.talkSeq);
       return true;
@@ -517,6 +560,111 @@ export class VideoService {
     this.recv!.stdin!.write(HelperCommand.TALK + "\n");
     this.holdTalk(i, ++this.talkSeq);
     return true;
+  }
+
+  /** Two-way audio: camera i's viewer connected with a microphone (talk.sh asks before it starts
+   *  writing MIC_FIFO). Tell recv to open the audio of the call being viewed, the app's "open audio"
+   *  before you talk. Returns why not, or undefined once recv was told. Unlike startTalk this never
+   *  places or switches a call: the microphone belongs to a view, and talk.sh asks again every couple
+   *  of seconds until that view's call is up. */
+  private startMic(i: number): string | undefined {
+    if (!this.twoWayAudio) return "two-way audio is off";
+    if (!isAlive(this.recv) || !this.recv?.stdin?.writable) return "the camera receiver is not running";
+    const c = this.call;
+    const viewed = this.holder === i && c?.cam === i;
+    const verdict = micVerdict({
+      switchOn: this.microphoneOn(i),
+      openAtStart: this.micOpenAtStart,
+      viewed,
+      ringView: viewed && !!c?.ringView,
+      live: viewed && c?.state === "live",
+    });
+    if ("refuse" in verdict) return verdict.refuse;
+    if (verdict.do === "answer") {
+      // The camera shows the held ring (early media). Talking answers it, as the app's answer button
+      // does; recv makes it THE call (the same bookkeeping as an announcement during a ring).
+      log.info(`microphone on ${this.camName(i)}: answering the doorbell call it is showing`);
+      this.ringPanel = null; // recv answers it now ("RECV RING gone" follows)
+      // The switch that answered it stays on for the call the ring becomes.
+      this.call = { cam: i, state: "requested", placedAt: Date.now(), retried: false, out: c?.out ?? "", mic: true };
+      this.recv.stdin.write(HelperCommand.MICROPHONE + "\n");
+      return undefined;
+    }
+    if (verdict.do === "open_muted") {
+      // two_way_audio_open_at_start with the switch off. The call was answered with its audio open,
+      // so the 'M' has nothing to open (it would, if this call had come up listen-only after all);
+      // the 'Q' right behind it holds the microphone back (recv reads them in order). The switch then
+      // only sends 'M' and 'Q' on an open audio: no renegotiation, no pause in the picture.
+      log.info(`microphone on ${this.camName(i)}: let in on the call's open audio, held back (its switch is off)`);
+      this.recv.stdin.write(HelperCommand.MICROPHONE + "\n" + HelperCommand.MICROPHONE_OFF + "\n");
+      return undefined;
+    }
+    log.info(
+      `microphone on ${this.camName(i)}: ` +
+        (this.micOpenAtStart ? "through to the panel, on the call's open audio" : "opening the call's audio"),
+    );
+    this.recv.stdin.write(HelperCommand.MICROPHONE + "\n");
+    return undefined;
+  }
+
+  /** The microphone switch of camera i (mqtt.ts publishes one per camera). It is the app's microphone
+   *  button, so it belongs to the camera call: every call starts with it off, it can be switched on
+   *  only while camera i's call is up or coming up (or its ring is on view), and it is off again when
+   *  that call is over, or when a viewer comes anew to a call that outlived the one before (micGone).
+   *  Returns the state it is in afterwards.
+   *  On: recv is told to take the viewer's microphone ('M': it lets it through on the call's open
+   *  audio, opens that audio first on a call answered listen-only, or answers the ring on view); on a
+   *  call still coming up, the waiting talk.sh gets in on its next ask. Off: recv is told to discard it
+   *  ('Q'); the call's audio stays open, as after the app's mute button. */
+  setMicrophone(i: number, on: boolean): boolean {
+    if (!this.cams[i]) return false;
+    if (this.microphoneOn(i) === on) return on;
+    const c = this.call;
+    if (!on) {
+      c!.mic = false; // it was on, so the call on record is camera i's
+      log.info(`microphone switch of ${this.camName(i)}: off`);
+      if (isAlive(this.recv) && this.recv?.stdin?.writable)
+        this.recv.stdin.write(HelperCommand.MICROPHONE_OFF + "\n");
+      return false;
+    }
+    if (!this.twoWayAudio || this.holder !== i || c?.cam !== i || c.state === "ended") {
+      log.info(
+        `microphone switch of ${this.camName(i)}: stays off, this camera has no call on view ` +
+          `(the switch is for the call being watched, like the app's microphone button)`,
+      );
+      return false;
+    }
+    c.mic = true;
+    log.info(`microphone switch of ${this.camName(i)}: on, until this call ends`);
+    const why = this.startMic(i); // sends 'M' when the call is up (or answers the ring on view)
+    if (why) log.debug(`microphone on ${this.camName(i)}: nothing to open now (${why})`);
+    return true;
+  }
+
+  /** Is camera i's microphone switch on? Only ever during its call. */
+  microphoneOn(i: number): boolean {
+    return !!this.call?.mic && this.call.cam === i;
+  }
+
+  // The microphone switch that was on for `call` is off again, and whoever shows it is told: the call
+  // is over, given up or about to be replaced, or (`stillUp`) a new viewer came to it while it is
+  // still up, and recv has to hold the microphone back on it from here. The one way a switch changes
+  // without a command.
+  private micGone(call: Call | null, stillUp = false) {
+    if (!call?.mic) return;
+    call.mic = false;
+    log.info(
+      `microphone switch of ${this.camName(call.cam)}: off again, ` +
+        (stillUp ? "a viewer came to its call anew" : "its call is over"),
+    );
+    if (stillUp && isAlive(this.recv) && this.recv?.stdin?.writable)
+      this.recv.stdin.write(HelperCommand.MICROPHONE_OFF + "\n");
+    this.onMicrophoneOff?.(call.cam);
+  }
+
+  /** Whether two-way audio is running (it is switched off when its FIFO could not be made). */
+  get talkBack(): boolean {
+    return this.twoWayAudio;
   }
 
   /** Hold the slot for camera i while its announcement plays (seq 0 = not sent to recv yet). */
@@ -541,7 +689,7 @@ export class VideoService {
   }
 
   /** End the live camera call if it belongs to this place (the "hang up" button): the same in-dialog
-   *  BYE as a viewer leaving, just now rather than after the reader-idle window. Resolves true once
+   *  BYE as a viewer leaving, just now rather than after the idle window. Resolves true once
    *  the call is down, false when no call of this place was up. Note a dashboard card still showing
    *  the camera reconnects on its own and places a new call. */
   async hangup(placeId: string): Promise<boolean> {
@@ -561,44 +709,57 @@ export class VideoService {
     return run;
   }
 
-  // Place the call for camera idx. The one-at-a-time arbitration is done in the /call handler (it
-  // switches away from another holder), so here we just place idx -- BYEing any stale call of its OWN
-  // first so we don't stack a duplicate on the same account B. Serialized via serialize(); never
-  // call directly.
-  private async placeCall(idx: number) {
+  // Place the call for camera idx. `out` = go2rtc's address for the stream of the viewer who asked
+  // ("" = nobody did: an announcement's call). The one-at-a-time arbitration is done in the /call
+  // handler (it switches away from another holder), so here we just place idx -- BYEing any stale call
+  // of its OWN first so we don't stack a duplicate on the same account B. Serialized via serialize();
+  // never call directly.
+  private async placeCall(idx: number, out = "") {
     const current = this.call;
-    // REUSE a live call: the viewer of THIS camera came back (or go2rtc restarted its producer) while
-    // recv still holds the call -- within recv's reader-idle window. Nothing to BYE, nothing to
-    // re-call: the new ffmpeg just reads the FIFO. Nudge one keyframe so it decodes at once instead of
-    // at the panel's next periodic IDR. This is the instant flip-back.
-    if (current?.cam === idx && current.ringView) {
-      log.info(`camera ${this.camName(idx)}: already showing its ring`);
-      return;
-    }
-    if (current?.cam === idx && current.state === "live") {
-      log.info(`reusing live video call to ${this.camName(idx)} (keyframe nudge)`);
+    // REUSE what is up: the viewer of THIS camera came back (or go2rtc restarted its stream) while
+    // recv still holds the call -- within recv's idle window -- or still shows the ring. Nothing to
+    // BYE, nothing to re-call: recv publishes to the viewer's address again and nudges one keyframe so
+    // the picture starts at once instead of at the panel's next periodic one. This is the instant
+    // flip-back. Without a viewer (an announcement riding the call) there is nothing to do: the call
+    // is up, and a viewer already watching it must not be made to wait for a keyframe.
+    const reattach = () => {
+      if (!out || !current) return;
+      // A camera that opens starts with its microphone off, also on a call still up from the viewer
+      // before: a switch that one left on is off again.
+      this.micGone(current, true);
+      current.out = out;
+      this.writeTarget(out);
       try {
         this.recv?.kill("SIGUSR2");
       } catch {
         /* recv gone; its respawn path recovers */
       }
+    };
+    if (current?.cam === idx && current.ringView) {
+      log.info(`camera ${this.camName(idx)}: already showing its ring`);
+      reattach();
+      return;
+    }
+    if (current?.cam === idx && current.state === "live") {
+      log.info(`reusing live video call to ${this.camName(idx)}${out ? " (keyframe nudge)" : ""}`);
+      reattach();
       return;
     }
     // A stale prior call (requested and never answered, or ended but not yet cancelled) -> clean it up
     // first, keeping the slot. Usually this camera's own; another camera's when the busy watchdog
     // freed the slot while its gateway request was still pending, which must be cancelled there or
-    // the panel can still connect it later into THIS camera's FIFOs.
+    // the panel can still connect it later into THIS camera's stream.
     const retried = current?.cam === idx ? current.retried : false;
     if (current) await this.cancel(current.cam, true);
-    this.writeTarget(idx); // point the shared recv at THIS camera's FIFOs before it answers
+    this.writeTarget(out); // where the shared recv publishes the call it is about to answer
     // This panel is ringing: it would ignore a camera request, but the ring itself has the picture.
     if (this.ringFrom(idx) && this.recv?.stdin?.writable) {
       log.info(`camera ${this.camName(idx)}: ringing -> showing the ring (the phones keep ringing)`);
-      this.call = { cam: idx, state: "requested", placedAt: Date.now(), retried: false, ringView: true };
+      this.call = { cam: idx, state: "requested", placedAt: Date.now(), retried: false, out, ringView: true };
       this.recv.stdin.write(HelperCommand.RING_PICTURE + "\n");
       return;
     }
-    const call: Call = { cam: idx, state: "requested", placedAt: Date.now(), retried };
+    const call: Call = { cam: idx, state: "requested", placedAt: Date.now(), retried, out };
     this.call = call;
     await this.callme.callDevice(this.optsFor(idx), this.cams[idx].placeId);
     log.info(`placed video call to ${this.camName(idx)}`);
@@ -607,9 +768,9 @@ export class VideoService {
     if (this.call === call && call.state === "requested") this.armBusyTimer(call);
   }
 
-  // go2rtc's stream.sh calls /call?cam=<i> (on view) and /hangup?cam=<i> (viewer left). The shared
-  // recv also calls /hangup, /connected and /ended with NO cam index -> those resolve to the current
-  // holder (there's only one live call).
+  // go2rtc's stream.sh calls /call?cam=<i>&out=<go2rtc's address for the stream> (on view); its talk.sh
+  // calls /talk?cam=<i> (a viewer with a microphone). The shared recv also calls /hangup, /connected
+  // and /ended with NO cam index -> those resolve to the current holder (there's only one live call).
   private async serveCallEndpoint(): Promise<void> {
     const handler: ControlHandler = async (req, res) => {
       const u = new URL(req.url || "/", "http://127.0.0.1");
@@ -632,6 +793,13 @@ export class VideoService {
         await this.serialize(() => this.cancel(idx));
         return void res.writeHead(200).end("ok");
       }
+      if (u.pathname === "/talk") {
+        // talk.sh (go2rtc's backchannel): a viewer of this camera has a microphone. 503 = not now; it
+        // asks again shortly, so a refusal is only worth a debug line.
+        const why = this.startMic(idx);
+        if (why) log.debug(`microphone on ${this.camName(idx)}: not now (${why})`);
+        return void res.writeHead(why ? 503 : 200).end(why ?? "ok");
+      }
       if (u.pathname === "/connected") {
         // recv reported media running -> the call really connected; cancel the busy watchdog.
         const call = this.call;
@@ -651,7 +819,10 @@ export class VideoService {
         // a normal idle teardown must not look like a never-connected call and send a needless
         // gateway cancel).
         const call = this.call;
-        if (call?.state === "live") call.state = "ended";
+        if (call?.state === "live") {
+          call.state = "ended";
+          this.micGone(call);
+        }
         const waiters = this.endWaiters;
         this.endWaiters = [];
         for (const w of waiters) w();
@@ -660,6 +831,12 @@ export class VideoService {
         return void res.writeHead(200).end("ok");
       }
       if (u.pathname !== "/call") return void res.writeHead(404).end();
+      // Where the viewer's stream is waiting for its publisher: only ever the embedded go2rtc.
+      const out = publishAddress(u.searchParams.get("out"), this.ports.rtsp);
+      if (!out) {
+        log.warn(`camera ${this.camName(idx)}: /call without a valid go2rtc address -> refused`);
+        return void res.writeHead(400).end("bad out");
+      }
 
       // ONE VIDEO CALL AT A TIME, with an ACTIVE SWITCH. If another camera holds the slot, BYE the
       // current call, wait for recv to confirm the dialog is over (cancel() awaits /ended), settle
@@ -686,13 +863,13 @@ export class VideoService {
           await this.cancel(prev); // in-dialog BYE on the shared account, awaited to its end
           await new Promise((r) => setTimeout(r, SWITCH_SETTLE_MS)); // the app's post-BYE gap
           log.info(`switch: previous call down, re-calling after ${Date.now() - now}ms`);
-          await this.placeCall(idx); // fresh call on the SAME account after the panel has released
+          await this.placeCall(idx, out); // fresh call on the SAME account after the panel has released
         }).catch((e) => log.error(`video switch ${this.camName(idx)} failed: ${(e as Error).message}`));
         return;
       }
       this.holder = idx;
       res.writeHead(200).end("ok"); // ack instantly; place the call in the background
-      this.serialize(() => this.placeCall(idx)).catch((e) =>
+      this.serialize(() => this.placeCall(idx, out)).catch((e) =>
         log.error(`video call ${this.camName(idx)} failed: ${(e as Error).message}`),
       );
     };

@@ -176,6 +176,65 @@ test("Ipercom cameras get an announce notify entity each, routed to that camera'
   assert.deepEqual(said, ["[1]: Be right down"]);
 });
 
+test("two-way audio: each camera gets a microphone switch that shows the state its camera call gives it", async () => {
+  const fake = new FakeMqtt();
+  const { b } = bridge(fake);
+  await b.start(doors);
+  // Camera "a" has a call on view, camera "b" has none: a switch takes "on" only during a call.
+  const viewed = { a: true, b: false };
+  const state = { a: false, b: false };
+  const asked: [string, boolean][] = [];
+  const mic = (k: "a" | "b", name: string) => ({
+    uid: `urmet_dev_1_${k}_microphone`,
+    name,
+    placeId: "dev-1",
+    deviceName: "Home",
+    model: "CallMe / Ipercom",
+    isOn: () => state[k],
+    set: (on: boolean) => {
+      asked.push([k, on]);
+      state[k] = on && viewed[k];
+    },
+  });
+  b.publishMicrophones([mic("a", "Front"), mic("b", "Back")]);
+
+  const cfg = fake.config("switch", "urmet_dev_1_a_microphone")!;
+  assert.equal(cfg.name, "Front microphone");
+  assert.equal(cfg.command_topic, "urmet/callme/urmet_dev_1_a_microphone/set");
+  assert.equal(cfg.state_topic, "urmet/callme/urmet_dev_1_a_microphone/state");
+  assert.equal(cfg.payload_on, "ON");
+  assert.equal(cfg.payload_off, "OFF");
+  assert.deepEqual((cfg.device as { identifiers: string[] }).identifiers, ["urmet_dev_1"], "joins the place's device");
+  // Published off, retained, with the entity: nothing is remembered from before a restart.
+  const states = () =>
+    fake.published.filter((p) => p.topic.endsWith("_microphone/state")).map((p) => [p.topic.split("/")[2], p.payload, p.retain]);
+  assert.deepEqual(states(), [
+    ["urmet_dev_1_a_microphone", "OFF", true],
+    ["urmet_dev_1_b_microphone", "OFF", true],
+  ]);
+
+  // A command is passed on, and what is reported back is the switch's own state: "on" takes for the
+  // camera on view and not for the other, which Home Assistant then shows off again. Anything but
+  // ON/OFF is ignored.
+  fake.message("urmet/callme/urmet_dev_1_a_microphone/set", "on");
+  fake.message("urmet/callme/urmet_dev_1_b_microphone/set", "ON");
+  fake.message("urmet/callme/urmet_dev_1_b_microphone/set", "TOGGLE");
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(asked, [["a", true], ["b", true]]);
+  assert.deepEqual(states().slice(2), [
+    ["urmet_dev_1_a_microphone", "ON", true],
+    ["urmet_dev_1_b_microphone", "OFF", true],
+  ]);
+
+  // The call ends and takes the switch along: no command, so the service has the states reported.
+  state.a = false;
+  b.reportMicrophones();
+  assert.deepEqual(states().slice(4), [
+    ["urmet_dev_1_a_microphone", "OFF", true],
+    ["urmet_dev_1_b_microphone", "OFF", true],
+  ]);
+});
+
 test("ringDoorbell fires the matching entrance, else every doorbell of the place", async () => {
   const fake = new FakeMqtt();
   const { b } = bridge(fake);

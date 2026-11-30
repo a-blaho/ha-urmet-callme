@@ -4,20 +4,15 @@
  * station.c (the 2Voice station helper). Header-only, one includer per binary (like talkout.h and
  * h264tap.h, which this header pulls in).
  *
- * Before including, the includer defines:
- *   TAP_LOG(fmt, ...)          its log function (also used by h264tap.h)
- *   static void lp_atap_target(char *out, size_t outsz)   -- defined AFTER the include is fine;
- *                                                            called with tap_targets_lock held --
- *                              the PCM FIFO the audio tap writes this call's decoded audio to
- *                              ("" = discard)
- *   static int lp_atap_adopt;  1 = re-ask lp_atap_target while the path is still empty (the
- *                              station learns the camera FIFO mid-call); 0 = ask once at graph start
- * and sets lp_talk_env to the env var naming the announcement FIFO before the core starts.
+ * Before including, the includer defines TAP_LOG(fmt, ...), its log function (also used by
+ * h264tap.h and campub.h), and sets lp_talk_env to the env var naming the announcement FIFO before
+ * the core starts, and lp_mic_env to the one naming the microphone FIFO (two-way audio; leave NULL
+ * for none). Where the camera's media goes is the includer's to say: campub_set_target() (campub.h).
  *
  * What lives here:
- *   - the PCM-tap sound card: a PLAYBACK writer that dumps the decoded audio (s16le) to a FIFO with
- *     atomic writes and level diagnostics, and a CAPTURE reader that pumps ticker-paced silence, or
- *     an announcement clip from the talk FIFO (talkout.h)
+ *   - the PCM-tap sound card: a PLAYBACK writer that hands the decoded audio to the camera publisher
+ *     (campub.h) with level diagnostics, and a CAPTURE reader that pumps ticker-paced silence, an
+ *     announcement clip from the talk FIFO, or the viewer's live microphone (both talkout.h)
  *   - lp_create_core(): data dirs, callbacks, User-Agent, DTMF as SIP INFO, TLS-only transport,
  *     headless video, the H.264 tap registered as the decoder, the video policy, certificate policy,
  *     the stable +sip.instance id, start, the sound card as the device, G.711 forced, and the account
@@ -58,9 +53,8 @@ static const char *lp_realm(void) {
 
 static MSFactory *g_factory = NULL;        /* stashed for the sound-card filter factories */
 static const char *lp_talk_env = NULL;     /* env var naming the announcement FIFO (talkout.h) */
-static int lp_atap_adopt = 0;              /* see the header comment */
+static const char *lp_mic_env = NULL;      /* env var naming the microphone FIFO (talkout.h MicIn) */
 static int g_lp_debug = 0;                 /* LpSetup.debug: the per-second diagnostics print */
-static void lp_atap_target(char *out, size_t outsz);
 
 static const char *dir_name(LinphoneMediaDirection d) {
   switch (d) {
@@ -95,138 +89,94 @@ static void send_pfu_info(LinphoneCall *call) {
   linphone_info_message_unref(info);
 }
 
-/* ---- Audio tap: liblinphone decodes the received audio to PCM; this minimal mediastreamer sound-card
- * PLAYBACK filter writes that PCM (s16le) to a FIFO instead of a speaker. ffmpeg reads it (-f s16le)
- * alongside the H.264 and muxes both into the go2rtc stream, so the HA camera gets sound. Codec-
- * agnostic: the tap is downstream of the decoder. A single G.711 codec is forced (lp_create_core), so
- * liblinphone drives this card at a DETERMINISTIC 8 kHz mono - the SET handlers just record that
- * format and stream.sh hardcodes the matching `-ar 8000 -ac 1` (raw s16le has no header). ---- */
+/* ---- Audio tap: liblinphone decodes the received audio to PCM for its "speaker"; this minimal
+ * mediastreamer sound-card PLAYBACK filter is that speaker. It hands every buffer to the camera
+ * publisher (campub.h), which sends it to the viewer as Opus on a stream of its own, next to the
+ * video and independent of it, as the app plays the two. Downstream of the decoder, so it carries
+ * what the app's user hears: the jitter buffer's pacing and its concealment of lost packets included.
+ * A single G.711 codec is forced (lp_create_core), so liblinphone drives this card at a
+ * DETERMINISTIC 8 kHz mono, which is what the publisher announces; any other format is not sent. ---- */
 typedef struct {
-  int fd;
-  char path[256];
   int rate;
   int nch;
-  long bytes;
-  int announced; /* logged the PCM format yet? */
-  /* Level diagnostics (per ~1s window): distinguishes "no/silent audio from the panel" (rms 0, or
-   * no buffers at all) from "audio arrives but does not reach the stream" (rms > 0, wrote > 0 but
-   * the listener hears nothing -> the problem is downstream in ffmpeg/go2rtc). */
-  long win_frames;  /* input buffers this window */
-  long win_dropped; /* buffers dropped on a full FIFO (EAGAIN) this window */
-  long win_samp;    /* samples accumulated this window */
+  int announced; /* said where this call's sound goes yet? */
+  int source;    /* the g_tap_source this tap's session was given (h264tap.h) */
+  long odd;      /* buffers in a format that is not relayed */
+  /* Level diagnostics (per ~1s window): distinguishes "no/silent audio from the panel" (avg 0, or no
+   * buffers at all) from "audio arrives but does not reach the viewer" (avg > 0, nothing relayed). */
+  long win_frames;   /* input buffers this window */
+  long win_relayed;  /* ...that went out to a viewer */
+  long win_dropped;  /* ...that the publisher had to drop (go2rtc not reading) */
+  long win_samp;     /* samples accumulated this window */
   double win_sumabs; /* sum of |sample| this window (avg level; no sqrt/-lm needed) */
-  int win_peak;     /* peak |sample| this window */
-  int stalled;      /* last window: every write dropped (nothing draining the FIFO) */
-  int gen;          /* the g_tap_gen this tap's path belongs to (h264tap.h) */
+  int win_peak;      /* peak |sample| this window */
+  long relayed;      /* buffers relayed on this call */
 } AudioTap;
 
 static void awrite_init(MSFilter *f) {
   AudioTap *s = ms_new0(AudioTap, 1);
-  s->fd = -1;
   s->rate = 48000; /* defaults; overwritten by whatever liblinphone SETs on the card */
   s->nch = 1;
-  tap_targets_lock();
-  s->gen = g_tap_gen;
-  lp_atap_target(s->path, sizeof s->path);
-  tap_targets_unlock();
+  s->source = g_tap_source;
   f->data = s;
-}
-
-/* Log the actual PCM format once. With G.711 forced this must read "8000 Hz, 1 ch"; anything
- * else means the codec forcing didn't take and stream.sh's hardcoded 8k/mono will be wrong. */
-static void awrite_announce(AudioTap *s) {
-  if (s->announced) return;
-  TAP_LOG("[atap] PCM format: %d Hz, %d ch, s16le\n", s->rate, s->nch);
-  s->announced = 1;
 }
 
 static void awrite_process(MSFilter *f) {
   AudioTap *s = (AudioTap *)f->data;
-  awrite_announce(s);
-  /* The camera targets changed on this live call (see g_tap_gen): reopen by path. The snapshot is
-   * taken under the targets lock, like the H.264 tap's. */
-  tap_targets_lock();
-  const int changed = s->gen != g_tap_gen;
-  if (changed) {
-    s->gen = g_tap_gen;
-    lp_atap_target(s->path, sizeof s->path);
-  } else if (!s->path[0] && lp_atap_adopt) {
-    lp_atap_target(s->path, sizeof s->path);
-  }
-  tap_targets_unlock();
-  if (changed && s->fd >= 0) { close(s->fd); s->fd = -1; }
-  if (s->fd < 0 && s->path[0]) {
-    /* Same O_RDWR|O_NONBLOCK trick as the H264 tap: we hold the FIFO open so writes never
-     * EPIPE when ffmpeg comes and goes; a full pipe just returns EAGAIN and we drop. */
-    int fd = open(s->path, O_RDWR | O_CREAT | O_NONBLOCK, 0644);
-    if (fd >= 0) {
-      s->fd = fd;
-      TAP_LOG("[atap] PCM stream opened -> %s (%d Hz, %d ch, s16le)\n", s->path, s->rate, s->nch);
-    }
-  }
+  /* With G.711 forced the format must be 8000 Hz, 1 ch; anything else means the codec forcing didn't
+   * take, and the sound is then not relayed (the publisher's encoder is set up for 8 kHz mono). And
+   * only the session being shown feeds the viewer (g_tap_source). */
+  const int relayable = s->rate == CAMPUB_AUDIO_RATE && s->nch == 1 && s->source == g_tap_source;
   mblk_t *im;
   while ((im = ms_queue_get(f->inputs[0])) != NULL) {
-    {
-      /* Level of THIS buffer (independent of whether the write below succeeds): tells us what the
-       * panel is actually sending. avg/peak 0 with buffers flowing = silence upstream (e.g. audio
-       * paused by the panel); no buffers at all = liblinphone built no audio graph. */
-      size_t alen = msgdsize(im);
-      msgpullup(im, alen);
-      const int16_t *pcm = (const int16_t *)im->b_rptr;
-      size_t nsamp = alen / 2;
-      for (size_t k = 0; k < nsamp; k++) {
-        int v = pcm[k];
-        int a = v < 0 ? -v : v;
-        if (a > s->win_peak) s->win_peak = a;
-        s->win_sumabs += (double)a;
-      }
-      s->win_samp += (long)nsamp;
-      s->win_frames++;
+    const size_t alen = msgdsize(im);
+    msgpullup(im, alen); /* linearize into one block (one whole set of PCM frames) */
+    const int16_t *pcm = (const int16_t *)im->b_rptr;
+    const size_t nsamp = alen / 2;
+    /* Level of THIS buffer (independent of whether it reaches a viewer): tells us what the panel is
+     * actually sending. avg/peak 0 with buffers flowing = silence upstream (e.g. audio paused by the
+     * panel); no buffers at all = liblinphone built no audio graph. */
+    for (size_t k = 0; k < nsamp; k++) {
+      const int v = pcm[k];
+      const int a = v < 0 ? -v : v;
+      if (a > s->win_peak) s->win_peak = a;
+      s->win_sumabs += (double)a;
     }
-    if (s->fd >= 0) {
-      size_t len = msgdsize(im);
-      msgpullup(im, len); /* linearize into one block (one whole set of PCM frames) */
-      /* Write the buffer in ONE call. A pipe write <= PIPE_BUF (4 KiB) is atomic under
-       * O_NONBLOCK: it writes everything or nothing (EAGAIN). Mediastreamer audio buffers are
-       * far smaller, so we never write a partial frame -- critical for audio, where a mid-frame
-       * byte offset would shift every subsequent sample and distort the whole stream (video
-       * tolerates this by resyncing on keyframes; audio does not). On EAGAIN (reader not
-       * draining) or any partial, we DROP the whole buffer to preserve frame alignment. */
-      ssize_t w = write(s->fd, im->b_rptr, len);
-      if (w == (ssize_t)len) {
-        s->bytes += (long)len;
-      } else if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-        s->win_dropped++; /* pipe full or interrupted: drop this buffer (stays frame-aligned) */
-      } else if (w < 0) {
-        close(s->fd); s->fd = -1; /* unexpected error -> reopen next tick */
+    s->win_samp += (long)nsamp;
+    s->win_frames++;
+    if (relayable) {
+      const int r = campub_audio(pcm, nsamp, now_ms());
+      if (r > 0) {
+        g_last_drain = time(NULL); /* a viewer is there (h264tap.h) */
+        s->win_relayed++;
+        s->relayed++;
+        if (!s->announced) {
+          s->announced = 1;
+          TAP_LOG("[atap] the call's sound (%d Hz, %d ch) is going to the viewer as Opus\n", s->rate, s->nch);
+        }
+      } else if (r < 0) {
+        s->win_dropped++;
       }
+    } else if (s->source == g_tap_source && campub_connected() && ++s->odd == 100) {
+      /* Said once, and only when it lasts: liblinphone opens the card in its default format for a
+       * moment before the call's codec is known. */
+      TAP_LOG("[atap] the call's sound is %d Hz, %d ch, not 8000 Hz mono: it is NOT relayed to the viewer\n",
+              s->rate, s->nch);
     }
     freemsg(im);
   }
-  /* Once per ~1s of audio, report the level + write health (only while a FIFO is the target; a
-   * door call with no camera would otherwise log a line a second for nothing). peak/avg 0 (or
-   * "0 buf") => the panel isn't sending audio to us (e.g. paused); peak/avg > 0 with total rising
-   * and dropped low => audio reaches the FIFO fine and the fault is downstream (ffmpeg/go2rtc). */
+  /* Once per ~1s of audio, the level and where it went: debug only (a line a second), and only while
+   * a viewer is connected (a door call with no camera would otherwise log it for nothing). peak/avg 0
+   * (or "0 buf") => the panel isn't sending audio to us (e.g. paused); peak/avg > 0 and relayed =>
+   * the sound reaches go2rtc and a fault is downstream of it. */
   if (s->win_samp >= s->rate && s->rate > 0) {
-    if (s->path[0]) {
-      long avg = s->win_samp ? (long)(s->win_sumabs / (double)s->win_samp) : 0;
-      /* Reader health, logged on TRANSITIONS so it is visible at any log level: a whole window
-       * dropped means nothing is reading the PCM FIFO -- ffmpeg gone (the viewer left; the H.264
-       * idle timer will end the call) or ffmpeg alive but not consuming audio (its video encode is
-       * behind real time and its audio input queue is full: see stream.sh's -thread_queue_size). */
-      int all_dropped = s->win_frames > 0 && s->win_dropped >= s->win_frames;
-      if (all_dropped && !s->stalled)
-        TAP_LOG("[atap] PCM FIFO not being drained: every audio buffer dropped this second "
-                "(no reader, or ffmpeg not consuming audio)\n");
-      else if (!all_dropped && s->stalled)
-        TAP_LOG("[atap] PCM FIFO draining again\n");
-      s->stalled = all_dropped;
-      /* The level line itself is a line a second for the whole call: debug only. */
-      if (g_lp_debug)
-        TAP_LOG("[atap] audio ~1s: %ld buf, avg=%ld peak=%d (of 32768), total=%ldB dropped=%ld\n",
-                s->win_frames, avg, s->win_peak, s->bytes, s->win_dropped);
+    if (g_lp_debug && (s->win_relayed || s->win_dropped)) {
+      const long avg = s->win_samp ? (long)(s->win_sumabs / (double)s->win_samp) : 0;
+      TAP_LOG("[atap] audio ~1s: %ld buf, avg=%ld peak=%d (of 32768), relayed=%ld dropped=%ld\n", s->win_frames,
+              avg, s->win_peak, s->win_relayed, s->win_dropped);
     }
     s->win_frames = 0;
+    s->win_relayed = 0;
     s->win_dropped = 0;
     s->win_samp = 0;
     s->win_sumabs = 0;
@@ -236,8 +186,7 @@ static void awrite_process(MSFilter *f) {
 
 static void awrite_uninit(MSFilter *f) {
   AudioTap *s = (AudioTap *)f->data;
-  if (s->fd >= 0) close(s->fd);
-  ms_message("[atap] uninit (%ld PCM bytes forwarded)", s->bytes);
+  ms_message("[atap] uninit (%ld buffers relayed)", s->relayed);
   ms_free(s);
 }
 
@@ -258,7 +207,7 @@ static MSFilterMethod awrite_methods[] = {
 static MSFilterDesc awrite_desc = {
     .id = MS_FILTER_PLUGIN_ID,
     .name = "PCMTapWriter",
-    .text = "Writes received PCM to a FIFO instead of a speaker",
+    .text = "Relays received PCM to the viewer instead of a speaker",
     .category = MS_FILTER_OTHER,
     .ninputs = 1,
     .noutputs = 0,
@@ -281,7 +230,10 @@ static MSFilterDesc awrite_desc = {
  * Announcements: with lp_talk_env naming a FIFO, blocks are filled from it instead (talkout.h; a
  * short read is zero-filled, so the steady RTP is unchanged), so a clip the control plane plays goes
  * out on the live call. The Ipercom answer is recvonly, so there the capture graph only runs once an
- * announcement has opened the call's audio (recv.c open_audio: re-INVITE with audio sendrecv). */
+ * announcement has opened the call's audio (recv.c open_audio: re-INVITE with audio sendrecv).
+ *
+ * Two-way audio: with lp_mic_env naming a FIFO, the viewer's microphone (G.711 A-law from go2rtc, via
+ * talk.sh) is laid over the block whenever no clip is playing (talkout.h MicIn). */
 typedef struct {
   int rate;
   int nch;
@@ -289,6 +241,7 @@ typedef struct {
   uint64_t start_ms; /* ticker time at the first process() */
   int64_t produced;  /* frames produced so far (per channel) */
   TalkIn talk;       /* announcement FIFO (talkout.h) */
+  MicIn mic;         /* live microphone FIFO (talkout.h) */
 } AudioSrc;
 
 static void aread_init(MSFilter *f) {
@@ -296,6 +249,7 @@ static void aread_init(MSFilter *f) {
   s->rate = 8000;
   s->nch = 1;
   talkin_init(&s->talk, "atap", TAP_LOG);
+  micin_init(&s->mic, "atap", TAP_LOG);
   f->data = s;
 }
 
@@ -304,6 +258,7 @@ static void aread_process(MSFilter *f) {
   uint64_t now = f->ticker->time;
   if (!s->started) {
     talkin_open(&s->talk, lp_talk_env ? lp_talk_env : "", s->rate, s->nch);
+    micin_open(&s->mic, lp_mic_env, s->rate, s->nch);
     s->started = 1;
     s->start_ms = now;
     return;
@@ -319,6 +274,7 @@ static void aread_process(MSFilter *f) {
     size_t bytes = (size_t)block * 2 * (size_t)s->nch; /* s16le */
     mblk_t *m = allocb(bytes, 0);
     talkin_fill(&s->talk, m->b_wptr, bytes, s->rate, s->nch);
+    micin_fill(&s->mic, m->b_wptr, bytes, s->talk.active); /* a clip wins over the microphone */
     m->b_wptr += bytes;
     ms_queue_put(f->outputs[0], m);
     s->produced += block;
@@ -329,6 +285,7 @@ static void aread_process(MSFilter *f) {
 static void aread_uninit(MSFilter *f) {
   AudioSrc *s = (AudioSrc *)f->data;
   talkin_close(&s->talk, s->rate, s->nch);
+  micin_close(&s->mic);
   ms_free(s);
 }
 
@@ -347,7 +304,7 @@ static MSFilterMethod aread_methods[] = {
 static MSFilterDesc aread_desc = {
     .id = MS_FILTER_PLUGIN_ID,
     .name = "PCMTapReader",
-    .text = "Silence / announcement capture source, ticker-paced (keeps a sendrecv audio graph fed)",
+    .text = "Silence / announcement / microphone capture source, ticker-paced",
     .category = MS_FILTER_OTHER,
     .ninputs = 0,
     .noutputs = 1,
@@ -437,6 +394,9 @@ static void lp_add_account(LinphoneCore *lc, const char *tag, const char *user, 
 static LinphoneCore *lp_create_core(const LpSetup *s, LinphoneCoreCbs *cbs) {
   LinphoneFactory *factory = linphone_factory_get();
   g_lp_debug = s->debug;
+  g_tap_debug = s->debug;
+  TAP_LOG("%s the camera is relayed to go2rtc as two independent streams: video as received, sound as Opus\n",
+          s->tag);
   /* liblinphone's own log: its warnings and errors at debug (a failed REGISTER, a refused SRTP, a
    * codec mismatch say why in there), the full message trace only when asked for by name - at
    * ~100 lines/s it pushed the add-on's own lines out of the Supervisor log window in under a minute. */
@@ -521,6 +481,19 @@ static LinphoneCore *lp_create_core(const LpSetup *s, LinphoneCoreCbs *cbs) {
     }
   }
 
+  /* NO echo cancellation, no echo limiter. liblinphone turns its echo canceller on by default, as a
+   * phone needs: it subtracts what the loudspeaker plays from what the microphone picks up. Here
+   * neither exists. "Playback" is a FIFO on its way to the viewer, and "capture" is silence, a clip,
+   * or the viewer's microphone, which their browser has echo-cancelled already. Left on, the
+   * canceller took the panel's sound as the reference and worked on the viewer's voice with it: the
+   * first two-way audio test on a panel was "works, but low quality", with mediastreamer's own
+   * "Getting reference signal but no echo to synchronize on" in the log. It also sat in the panel's
+   * sound on its way to the viewer. Nothing here has an acoustic path, so it can only do harm. */
+  linphone_core_enable_echo_cancellation(lc, FALSE);
+  linphone_core_enable_echo_limiter(lc, FALSE);
+  TAP_LOG("%s echo cancellation off (no loudspeaker or microphone here: the viewer's browser does it)\n",
+          s->tag);
+
   /* Force a single audio codec family so the tapped PCM format is DETERMINISTIC. The panel offers
    * both Opus (48 kHz stereo) and G.711 (8 kHz mono) and liblinphone picks a different one per call;
    * a shifting rate/channel layout makes a raw-PCM tap unusable. Keep only G.711 (PCMU/PCMA = 8 kHz
@@ -535,6 +508,21 @@ static LinphoneCore *lp_create_core(const LpSetup *s, LinphoneCoreCbs *cbs) {
       if (keep) TAP_LOG("%s audio codec kept: %s\n", s->tag, mime);
     }
     bctbx_list_free(pts); /* free the list nodes only (safe across liblinphone ownership quirks) */
+  }
+  /* And a single video codec: H.264, the only one the tap can relay. liblinphone also has VP8 built
+   * in and OFFERS every codec it has. An answer never shows that (it mirrors the panel's offer), but
+   * the re-INVITE that opens the call's audio is an offer of ours: with VP8 enabled it read
+   * "m=video ... 97 96" (VP8 first) where the call had been negotiated as "... 96". */
+  {
+    bctbx_list_t *pts = linphone_core_get_video_payload_types(lc);
+    for (bctbx_list_t *it = pts; it; it = it->next) {
+      LinphonePayloadType *pt = (LinphonePayloadType *)it->data;
+      const char *mime = linphone_payload_type_get_mime_type(pt);
+      int keep = mime && strcasecmp(mime, "H264") == 0;
+      linphone_payload_type_enable(pt, keep);
+      if (keep) TAP_LOG("%s video codec kept: %s\n", s->tag, mime);
+    }
+    bctbx_list_free(pts);
   }
 
   lp_add_account(lc, s->tag, s->user, s->pass, 1);

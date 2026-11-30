@@ -4,6 +4,8 @@
 //           plus per place "ready" (2Voice pre-warm), "hang up" and "next camera" when video is on
 //   event   one doorbell per entrance/panel (device_class doorbell), firing `ring`
 //   notify  announcements: one per 2Voice place, and one per Ipercom camera when video is on
+//   switch  two-way audio: one "microphone" per camera, whether the panel hears a viewer's microphone
+//           (the app's microphone button: on only during a camera call, off again when it ends)
 // The strike is momentary with no state feedback, so a stateless button models it (no lock state).
 import mqtt, { IClientOptions, MqttClient } from "mqtt";
 import { Announcer, type TalkTarget } from "./announce.js";
@@ -45,6 +47,18 @@ export interface IpercomAnnounceCam {
   target: TalkTarget;
 }
 
+/** A camera's microphone switch (two-way audio; published once video is up). Its state is the
+ *  camera call's (micSwitch.ts): off until switched on during one, and off again when it ends. */
+export interface MicrophoneSwitch {
+  uid: string; // the entity's unique id
+  name: string; // the camera (entrance panel)
+  placeId: string;
+  deviceName: string; // the HA device it joins
+  model: string;
+  isOn(): boolean;
+  set(on: boolean): void; // ask for a state; isOn() then says what it is (on is refused without a call)
+}
+
 /** A place whose camera call the "hang up" / "next camera" buttons act on (published once video is up). */
 export interface HangupPlace {
   placeId: string;
@@ -70,6 +84,7 @@ export class MqttBridge {
   private client!: MqttLike;
   private handlers = new Map<string, CommandHandler>(); // command_topic -> what a message there does
   private doorbells: Doorbell[] = [];
+  private micStates: (() => void)[] = []; // per microphone switch: publish its state
   private counts = { relays: 0, tvRelays: 0 };
   private availTopic = "urmet/callme/availability";
   private prefix: string; // HA MQTT-discovery topic prefix (default "homeassistant")
@@ -170,7 +185,7 @@ export class MqttBridge {
    *  topic and remember what a message there does. `uid` is the unique_id and names both topics, so
    *  the ids older builds published stay stable. */
   private publishEntity(
-    component: "button" | "event" | "notify",
+    component: "button" | "event" | "notify" | "switch",
     uid: string,
     cfg: Record<string, unknown>,
     handler?: CommandHandler,
@@ -325,9 +340,52 @@ export class MqttBridge {
     log.info(`published ${cams.length} Ipercom announcement entit${cams.length === 1 ? "y" : "ies"}`);
   }
 
+  /** One "microphone" `switch` per camera with two-way audio, published once the video service is
+   *  up. On, a viewer's microphone on that camera reaches the entrance panel; off, the add-on holds
+   *  it back. The state published is always the switch's own (`isOn`), after a command too: turning
+   *  it on with no camera call on view does not take, and Home Assistant shows it off again. It is
+   *  retained on the entity's state topic, so Home Assistant shows it right after its own restart. */
+  publishMicrophones(mics: MicrophoneSwitch[]) {
+    this.micStates = [];
+    for (const m of mics) {
+      const name = `${m.name} microphone`;
+      const stateTopic = `urmet/callme/${m.uid}/state`;
+      const publishState = () =>
+        this.client.publish(stateTopic, m.isOn() ? "ON" : "OFF", { retain: true });
+      this.publishEntity(
+        "switch",
+        m.uid,
+        {
+          name,
+          icon: "mdi:microphone",
+          state_topic: stateTopic,
+          payload_on: "ON",
+          payload_off: "OFF",
+          device: this.deviceFor(m.placeId, m.deviceName, m.model),
+        },
+        (payload) => {
+          const p = payload.trim().toUpperCase();
+          if (p !== "ON" && p !== "OFF") return void log.warn(`${name}: ignoring command "${payload}"`);
+          log.info(`switch ${p} for ${name}`);
+          m.set(p === "ON");
+          publishState();
+        },
+      );
+      this.micStates.push(publishState);
+      publishState();
+    }
+    log.info(`published ${mics.length} microphone switch(es)`);
+  }
+
+  /** Publish the state of the microphone switches again: one changed without a command (a switch
+   *  goes off with its camera call). */
+  reportMicrophones() {
+    for (const publish of this.micStates) publish();
+  }
+
   /** One "hang up" `button` per place with a camera, published once the video service is up (it
    *  starts after the bridge, and only with `video: true`). A press ends the place's live camera
-   *  call at once instead of waiting for the reader-idle window; `handler` resolves whether a call
+   *  call at once instead of waiting for the idle window; `handler` resolves whether a call
    *  was up. */
   publishHangup(places: HangupPlace[], handler: (placeId: string) => Promise<boolean>) {
     for (const p of places) {

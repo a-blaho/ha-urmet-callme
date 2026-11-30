@@ -53,11 +53,13 @@ test("the stdin command alphabet is pinned", () => {
     PREWARM: "W",
     RELEASE: "H",
     TALK: "T",
+    MICROPHONE: "M",
+    MICROPHONE_OFF: "Q",
     TALK_ON_RING: "R",
     RING_PICTURE: "E",
     CAMERA: "V",
   });
-  assert.equal(cameraCommand("/tmp/a.h264", "/tmp/a.pcm"), "V /tmp/a.h264 /tmp/a.pcm");
+  assert.equal(cameraCommand("rtsp://127.0.0.1:8554/abc"), "V rtsp://127.0.0.1:8554/abc");
 });
 
 test("parseRecvRing reads recv's ring lines and nothing else", () => {

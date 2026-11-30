@@ -27,14 +27,6 @@ export function sipUri(address: string): string {
  *  outgoing calls on. The C helpers carry the same literal (they cannot import this). */
 export const SIP_USER_AGENT = "UrmetCallForwarding-Android";
 
-/** The per-camera FIFO pair the media helper writes and stream.sh's ffmpeg reads: raw Annex-B H.264 and
- *  raw PCM (s16le 8 kHz mono, G.711 forced). Camera `i` is the go2rtc stream `urmet_cam_<i>`; the paths
- *  are passed to stream.sh as arguments. stream.sh re-checks them against this exact shape before
- *  handing them to ffmpeg (go2rtc's LAN API lets anyone choose the arguments), so keep the two in step. */
-export function camFifos(i: number): { h264: string; pcm: string } {
-  return { h264: `/tmp/urmet_cam_${i}.h264`, pcm: `/tmp/urmet_cam_${i}.pcm` };
-}
-
 /** Topological codes use `#` wildcards in the device list but arrive as `_` in the same positions in
  *  the panel's SIP From. Canonicalize (# and _ -> #) so they compare equal. */
 export const canonTopo = (s: string) => (s || "").replace(/[_#]/g, "#");

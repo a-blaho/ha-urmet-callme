@@ -1,7 +1,14 @@
 // The pieces of the camera pipeline that both video services (video.ts for Ipercom, twoVoiceStation.ts for
-// 2Voice) share: the per-camera FIFO pair the media helper writes and stream.sh's ffmpeg reads, and the
-// loopback HTTP control endpoint stream.sh and the helper call back into. The per-family call control
-// stays in the services; only one of them runs at a time (index.ts).
+// 2Voice) share: the address a camera's media is published to, the FIFOs of the audio that goes the
+// other way (announcements, the microphone), and the loopback HTTP control endpoint stream.sh, talk.sh
+// and the helper call back into. The per-family call control stays in the services; only one of them
+// runs at a time (index.ts).
+//
+// THE MEDIA PATH. The media helper relays the call's video and sound straight to go2rtc as two
+// independent RTP streams (video-recv/campub.h), the way the official app plays them, so nothing here
+// touches media. go2rtc starts a camera's stream on demand: it runs stream.sh with `{output}`, its own
+// address for that stream, and waits for a publisher there. stream.sh passes the address to /call, the
+// service hands it to the helper, and the helper connects.
 import { execFileSync } from "node:child_process";
 import { unlinkSync } from "node:fs";
 import { createServer, IncomingMessage, Server, ServerResponse } from "node:http";
@@ -10,6 +17,15 @@ import { logger } from "./logger.js";
 const log = logger("camera");
 
 export type ControlHandler = (req: IncomingMessage, res: ServerResponse) => void | Promise<void>;
+
+/** go2rtc's address for a camera's stream, as /call received it from stream.sh: accepted only when it
+ *  is the embedded go2rtc itself (`rtsp://127.0.0.1:<its RTSP port>/<name>`). go2rtc's API is open on
+ *  the LAN and lets a client pick stream.sh's arguments, so the address is checked here as well as in
+ *  stream.sh and in the helper: the camera must never be sent anywhere else. */
+export function publishAddress(out: string | null, rtspPort: number): string | undefined {
+  const m = /^rtsp:\/\/127\.0\.0\.1:(\d{1,5})\/[0-9A-Za-z_-]{1,128}$/.exec(out ?? "");
+  return m && Number(m[1]) === rtspPort ? (out as string) : undefined;
+}
 
 /** (Re)create the given paths as real FIFOs. The helper opens them O_RDWR|O_CREAT, so without a FIFO
  *  already there O_CREAT would make a plain file; a stale FIFO from a previous run is replaced. */

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { STREAM_SCRIPT, go2rtcConfig, webrtcListen } from "./go2rtc.js";
+import { STREAM_SCRIPT, TALK_SCRIPT, go2rtcConfig, micFifo, webrtcListen } from "./go2rtc.js";
 
 const ports = { api: 1984, rtsp: 8554, webrtc: 8555 };
 
@@ -20,18 +20,55 @@ test("go2rtcConfig keeps the LAN hardening keys", () => {
 
 test("go2rtcConfig emits one on-demand stream per camera with the call port", () => {
   const cfg = go2rtcConfig(2, 45123, ports);
-  // argv: index, {output}, control port, H.264 FIFO, PCM FIFO (stream.sh reads $4/$5, nothing hardcoded)
+  // argv: index, {output} (where the helper publishes), control port
   assert.match(
     cfg,
-    /^  urmet_cam_0: "exec:\/app\/stream\.sh 0 \{output\} 45123 \/tmp\/urmet_cam_0\.h264 \/tmp\/urmet_cam_0\.pcm#starttimeout=60"$/m,
+    /^  urmet_cam_0: "exec:\/app\/stream\.sh 0 \{output\} 45123#starttimeout=60"$/m,
   );
   assert.match(
     cfg,
-    /^  urmet_cam_1: "exec:\/app\/stream\.sh 1 \{output\} 45123 \/tmp\/urmet_cam_1\.h264 \/tmp\/urmet_cam_1\.pcm#starttimeout=60"$/m,
+    /^  urmet_cam_1: "exec:\/app\/stream\.sh 1 \{output\} 45123#starttimeout=60"$/m,
   );
   assert.ok(!cfg.includes("urmet_cam_2"));
   assert.match(cfg, /^rtsp: \{ listen: ":8554" \}$/m);
   assert.ok(cfg.endsWith("\n"));
+});
+
+test("two-way audio adds a backchannel source per camera and allows talk.sh, only when asked", () => {
+  // Off: the stream lines and the exec allowlist are exactly the one-way ones (pinned above).
+  assert.ok(!go2rtcConfig(2, 45123, ports).includes("talk.sh"));
+  assert.ok(!go2rtcConfig(2, 45123, ports, false, []).includes("backchannel"));
+
+  const cfg = go2rtcConfig(2, 45123, ports, false, [micFifo("ipercom"), undefined]);
+  // Camera 0: the view source first (go2rtc matches a viewer's video/audio on it and never starts
+  // talk.sh), then the backchannel: index, control port, FIFO; A-law 8 kHz, what the browser can send.
+  assert.match(
+    cfg,
+    new RegExp(
+      [
+        '^  urmet_cam_0:$',
+        '^    - "exec:/app/stream\\.sh 0 \\{output\\} 45123#starttimeout=60"$',
+        '^    - "exec:/app/talk\\.sh 0 45123 /tmp/urmet_mic_ipercom\\.alaw#backchannel=1#audio=alaw/8000"$',
+      ].join("\n"),
+      "m",
+    ),
+  );
+  // Camera 1 has no microphone FIFO: its stream stays the single source.
+  assert.match(cfg, /^  urmet_cam_1: "exec:\/app\/stream\.sh 1 \{output\} 45123#starttimeout=60"$/m);
+  assert.equal(cfg.match(/backchannel=1/g)?.length, 1);
+  // exec may now run the two scripts, and still nothing else.
+  assert.match(
+    cfg,
+    new RegExp(`^exec: \\{ allow_paths: \\["${STREAM_SCRIPT}", "${TALK_SCRIPT}"\\] \\}$`, "m"),
+  );
+});
+
+test("micFifo names only what talk.sh accepts", () => {
+  assert.equal(micFifo("ipercom"), "/tmp/urmet_mic_ipercom.alaw");
+  // talk.sh takes /tmp/urmet_mic_<[A-Za-z0-9_]+>.alaw and nothing else: a place id can never add a
+  // path separator or a dot.
+  assert.equal(micFifo("../etc/x y"), "/tmp/urmet_mic____etc_x_y.alaw");
+  assert.match(micFifo("12:ab"), /^\/tmp\/urmet_mic_[A-Za-z0-9_]+\.alaw$/);
 });
 
 test("go2rtcConfig surfaces exec stderr only in debug", () => {

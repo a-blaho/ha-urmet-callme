@@ -8,6 +8,7 @@ import {
   HelperChild,
   HelperProcs,
   HelperTiming,
+  micFifoOf,
   talkFifoOf,
   TwoVoiceStation,
   TwoVoiceStationOptions,
@@ -125,6 +126,105 @@ test("video on: the helper gets STATION_VIDEO, so its pre-warm is the camera cal
   const on = service(p, {}, { video: true });
   on.svc.start();
   assert.equal(on.procs.spawns[0].env.STATION_VIDEO, "1");
+});
+
+test("two-way audio: the helper gets the microphone FIFO only with video, and 'M' only while the camera is on", async () => {
+  const p = place();
+  // Off (the default), and on without video (nothing to ride on): no FIFO, no env, every request refused.
+  for (const opts of [{ video: true }, { twoWayAudio: true }]) {
+    const off = service(p, {}, opts);
+    off.svc.start();
+    assert.equal(off.procs.spawns[0].env.STATION_MIC_IN, undefined);
+    assert.ok(!off.procs.fifos.includes(micFifoOf(p.id)));
+    off.procs.spawns[0].say("CAMERA ok");
+    await flush();
+    assert.equal(off.svc.microphone(p.id), "two-way audio is off");
+    assert.equal(off.procs.spawns[0].cmds, "");
+  }
+
+  const { svc, procs } = service(p, {}, { video: true, twoWayAudio: true });
+  svc.start();
+  const c = procs.spawns[0];
+  assert.match(micFifoOf(p.id), /^\/tmp\/urmet_mic_[A-Za-z0-9_]+\.alaw$/, "the shape talk.sh accepts");
+  assert.equal(c.env.STATION_MIC_IN, micFifoOf(p.id));
+  assert.ok(procs.fifos.includes(micFifoOf(p.id)), "the microphone FIFO is created");
+  // The microphone rides a view: with no picture on, talk.sh is told to ask again, and no call is placed.
+  assert.equal(svc.microphone(p.id), "the camera is not being viewed");
+  assert.equal(c.cmds, "");
+  // A view starts with the microphone switch off, like the app's button: the viewer's microphone waits.
+  c.say("CAMERA ok");
+  await flush();
+  assert.equal(svc.microphone(p.id), "its microphone switch is off");
+  assert.equal(c.cmds, "");
+  assert.equal(svc.setMicrophone(p.id, true), true);
+  await flush();
+  assert.equal(c.cmds, "M\n", "switched on: the helper opens the audio at once");
+  assert.equal(svc.microphone(p.id), undefined, "and talk.sh is let in when it asks");
+  await flush();
+  assert.equal(c.cmds, "M\nM\n");
+  c.say("CAMERA end");
+  await flush();
+  assert.equal(svc.microphone(p.id), "the camera is not being viewed");
+  assert.equal(svc.microphone("nope"), "the station helper is not ready");
+});
+
+test("two-way audio: the microphone switch is the view's: off when it starts, off again when it ends", async () => {
+  const p = place();
+  const { svc, procs } = service(p, {}, { video: true, twoWayAudio: true });
+  svc.start();
+  const c = procs.spawns[0];
+  const wentOff: string[] = [];
+  svc.onMicrophoneOff = (placeId) => wentOff.push(placeId);
+  assert.equal(svc.microphoneOn(p.id), false, "off until someone switches it on");
+
+  // With nobody watching there is no call for it to belong to: it does not take.
+  assert.equal(svc.setMicrophone(p.id, true), false);
+  assert.equal(svc.microphoneOn(p.id), false);
+  assert.equal(svc.setMicrophone(p.id, false), false, "off is off");
+  c.say("CAMERA ok");
+  await flush();
+  assert.equal(c.cmds, "", "and nothing of it is left for the view that starts next");
+  assert.equal(svc.microphone(p.id), "its microphone switch is off");
+
+  // On during the view: the helper opens the audio now, without waiting for talk.sh to ask.
+  assert.equal(svc.setMicrophone(p.id, true), true);
+  assert.equal(svc.microphoneOn(p.id), true);
+  await flush();
+  assert.equal(c.cmds, "M\n");
+  // Off while the microphone flows: the helper discards it ('Q'), nothing is hung up; on brings it back.
+  assert.equal(svc.setMicrophone(p.id, false), false);
+  svc.setMicrophone(p.id, false); // no change, nothing sent twice
+  await flush();
+  assert.equal(c.cmds, "M\nQ\n");
+  svc.setMicrophone(p.id, true);
+  await flush();
+  assert.equal(c.cmds, "M\nQ\nM\n");
+  assert.deepEqual(wentOff, [], "commands are answered, not reported");
+
+  // The view ends with the switch on: it is off again, and whoever shows it is told.
+  c.say("CAMERA end");
+  await flush();
+  assert.equal(svc.microphoneOn(p.id), false);
+  assert.deepEqual(wentOff, [p.id]);
+  // The next view starts silent, whatever the last one ended with.
+  c.say("CAMERA ok");
+  await flush();
+  assert.equal(svc.microphoneOn(p.id), false);
+  assert.equal(svc.microphone(p.id), "its microphone switch is off");
+  assert.equal(c.cmds, "M\nQ\nM\n");
+
+  // A picture that fails, and a helper that dies, end the view the same way.
+  svc.setMicrophone(p.id, true);
+  c.say("CAMERA fail no answer");
+  await flush();
+  assert.equal(svc.microphoneOn(p.id), false);
+  c.say("CAMERA ok");
+  await flush();
+  svc.setMicrophone(p.id, true);
+  c.exit(1);
+  assert.equal(svc.microphoneOn(p.id), false);
+  assert.deepEqual(wentOff, [p.id, p.id, p.id]);
+  assert.equal(svc.setMicrophone("nope", true), false, "an unknown place has no switch");
 });
 
 test("a place without a station gets no helper until placesRefreshed() or stationLearned() sees one", () => {

@@ -21,6 +21,25 @@ configuration:
       2Voice: open the station's sound when the camera opens, so the stream carries the entrance
       sound. Off by default, as in the official app. When on, "next camera" has to call the station
       again (a few seconds of black, and the station's relays click).
+  two_way_audio:
+    name: Two-way audio (experimental)
+    description: >-
+      With video on: let a viewer talk to the visitor. A camera card with a microphone (WebRTC
+      Camera card, media "video,audio,microphone") sends your voice to the entrance panel while the
+      camera's microphone switch is on. Like the official app's microphone button, the switch is off
+      whenever a camera call starts. Off by default: the camera streams are reachable on your
+      network without a password, and with this on a microphone on them reaches the panel's speaker
+      for as long as a switch is on.
+  two_way_audio_open_at_start:
+    name: Two-way audio - answer camera calls with the audio open
+    description: >-
+      Ipercom, with two-way audio on. On (default): a camera's call is answered with its audio open
+      and your microphone is held back until its switch is on, so switching it on interrupts nothing;
+      the panel's speaker is then on, silent, during every camera view. Off: as in the official
+      Android app, the call is answered listen-only and the audio is opened when you switch the
+      microphone on; panels on older firmware restart their streams then (no sound for about 1.4
+      seconds, no picture for about 2.4). Either way a ringing doorbell is answered only by switching
+      the microphone on.
   go2rtc_api_port:
     name: go2rtc API port
     description: >-

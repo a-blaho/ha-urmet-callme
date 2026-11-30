@@ -33,7 +33,7 @@ ARG GO2RTC_SHA256_ARM64=359fabade8a7a51e81a55fe6df6b0ef81764a5e1d63179577534eaaa
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates curl build-essential pkg-config \
-      liblinphone-dev linphone-cli mediastreamer2-plugin-openh264 ffmpeg \
+      liblinphone-dev linphone-cli mediastreamer2-plugin-openh264 libopus-dev ffmpeg \
  && curl -fsSL https://deb.nodesource.com/setup_22.x -o /tmp/nodesource.sh \
  && bash /tmp/nodesource.sh \
  && apt-get install -y --no-install-recommends nodejs \
@@ -60,22 +60,19 @@ COPY video-recv/station.c ./station.c
 COPY video-recv/lpcommon.h ./lpcommon.h
 COPY video-recv/talkout.h ./talkout.h
 COPY video-recv/h264tap.h ./h264tap.h
+COPY video-recv/h264rtp.h ./h264rtp.h
+COPY video-recv/campub.h ./campub.h
 COPY stream.sh ./stream.sh
+COPY talk.sh ./talk.sh
 
 # Build the TS control plane, compile the liblinphone helpers (recv = the Ipercom camera receiver,
 # station = the 2Voice station helper), drop dev deps.
-# Also generate a tiny black H.264 keyframe (SPS+PPS+IDR, CIF 352x288 baseline): recv writes it to the
-# output FIFO at the start of each call so ffmpeg (and thus go2rtc) can ADVERTISE the video track
-# immediately, before the panel's first real keyframe (~4s later) -- otherwise the on-demand WebRTC
-# negotiation completes with no track and the viewer locks in a black session until a refresh.
 RUN npm run build \
- && cc -O2 -Wall recv.c -llinphone -lbctoolbox -lbellesip -lmediastreamer -lortp \
+ && cc -O2 -Wall recv.c -llinphone -lbctoolbox -lbellesip -lmediastreamer -lortp -lopus \
       -o /usr/local/bin/recv \
- && cc -O2 -Wall station.c -llinphone -lbctoolbox -lbellesip -lmediastreamer -lortp \
+ && cc -O2 -Wall station.c -llinphone -lbctoolbox -lbellesip -lmediastreamer -lortp -lopus \
       -o /usr/local/bin/station \
- && ffmpeg -hide_banner -loglevel error -f lavfi -i color=black:s=352x288:r=25 \
-      -frames:v 1 -c:v libx264 -profile:v baseline -pix_fmt yuv420p -f h264 /app/black.h264 \
- && chmod +x /app/stream.sh \
+ && chmod +x /app/stream.sh /app/talk.sh \
  && npm prune --omit=dev
 
 ENV NODE_ENV=production

@@ -3,8 +3,11 @@
 // on-demand camera call: the door is opened by placing a SIP call to the station and sending an in-call
 // tone, and the camera is the H.264 the station sends on that same call. One call per station, so one
 // process owns it and does both -- door/gate, pre-warm, announcements, the doorbell ring it holds, and,
-// with `video: true`, the camera tapped into the FIFOs stream.sh's ffmpeg reads (the same go2rtc +
-// stream.sh pipeline as the IPERCOM receiver; see cameraPipeline.ts).
+// with `video: true`, the camera, which the helper relays to go2rtc (the same go2rtc + stream.sh
+// pipeline as the IPERCOM receiver; see cameraPipeline.ts). With `two_way_audio` on top, the
+// viewer's microphone goes out on that call too, once the place's microphone switch is on (off when a
+// view starts, like the app's microphone button; setMicrophone): talk.sh asks /talk, an 'M' has the
+// helper open the audio, and it plays what talk.sh copies into the place's microphone FIFO.
 //
 // Why persistent: a cold SIP register per press cost ~2-3 s; the helper registers once at startup and
 // each press pays only the call-setup time (or nothing, on a call already up: keep-alive, pre-warm, or
@@ -14,12 +17,12 @@ import { mkdirSync } from "node:fs";
 import type { Server } from "node:http";
 import { macHeaderOf, Place } from "./place.js";
 import type { TalkTarget } from "./announce.js";
-import { listenControl, makeFifos, type ControlHandler } from "./cameraPipeline.js";
-import { Go2rtcPorts, Go2rtcProcess, go2rtcConfig } from "./go2rtc.js";
+import { listenControl, makeFifos, publishAddress, type ControlHandler } from "./cameraPipeline.js";
+import { Go2rtcPorts, Go2rtcProcess, go2rtcConfig, micFifo } from "./go2rtc.js";
 import { cameraCommand, HelperCommand, parseHelperLine } from "./helperProtocol.js";
 import { isDebug, logger } from "./logger.js";
 import { ChildLike, waitForExit } from "./proc.js";
-import { camFifos, sanitize, stableUuid } from "./util.js";
+import { sanitize, stableUuid } from "./util.js";
 
 const log = logger("2voice");
 
@@ -74,7 +77,8 @@ export interface HelperChild extends ChildLike {
   removeAllListeners(ev: string): unknown;
   kill(signal?: NodeJS.Signals): unknown;
 }
-/** What the service does to the system: spawn a helper, (re)create a FIFO. Injected by tests. */
+/** What the service does to the system: spawn a helper, (re)create a FIFO (announcements and the
+ *  microphone). Injected by tests. */
 export interface HelperProcs {
   spawn(command: string, args: string[], env: NodeJS.ProcessEnv): HelperChild;
   mkfifo(path: string): void;
@@ -89,6 +93,11 @@ const IDLE_SECONDS = 10; // camera off (and the call released after the keep-ali
 /** Announcements (announce.ts): the place's talk FIFO. PCM written here (s16le, 8 kHz mono) goes
  *  out on the station call as its audio (the helper reads it as STATION_AUDIO_IN, talkout.h). */
 export const talkFifoOf = (placeId: string) => `/tmp/urmet_talk_${sanitize(placeId)}.pcm`;
+
+/** Two-way audio: the place's microphone FIFO. talk.sh (go2rtc's backchannel) writes the viewer's
+ *  microphone here as G.711 A-law, and the helper plays it on the station call (STATION_MIC_IN,
+ *  talkout.h MicIn). */
+export const micFifoOf = (placeId: string) => micFifo(placeId);
 
 /** An openable 2Voice relay (a door and a gate per place; see doors()). */
 export interface TwoVoiceDoor {
@@ -118,6 +127,8 @@ interface Helper {
   camWaiters: ((failure: string | undefined) => void)[];
   ringing: boolean; // the helper holds the place's doorbell ring call: "RING held/gone"
   camOn: boolean; // the camera is being fed (CAMERA ok seen, no CAMERA end yet)
+  mic: boolean; // two-way audio: the place's microphone switch is on (setMicrophone). Only ever while
+  // camOn: it is the app's microphone button, off when a view starts and off again when it ends.
   restarting?: boolean; // restart() is waiting for the old child to exit; a second request joins it
 }
 
@@ -127,6 +138,7 @@ export interface TwoVoiceStationOptions {
   talkDtmf: string; // announcements: the open-audio digit sent first ("" = none)
   audioAtStart: boolean; // `video_2voice_audio`: open the station's audio on every camera call
   video?: boolean; // 2Voice video is on: the pre-warm places the camera call (the app's camera screen)
+  twoWayAudio?: boolean; // with video: a backchannel per stream for the viewer's microphone
   timing?: Partial<HelperTiming>; // test seam
   procs?: HelperProcs; // test seam
 }
@@ -134,8 +146,11 @@ export interface TwoVoiceStationOptions {
 export class TwoVoiceStation {
   private helpers = new Map<string, Helper>(); // placeId -> its station helper
   private stopping = false;
+  /** Two-way audio: the place's microphone switch went off without a command, with the camera's
+   *  picture (micGone). Whoever shows the switch sets this. */
+  onMicrophoneOff?: (placeId: string) => void;
   // Video (startVideo): one go2rtc stream per place with a station, fed by that place's helper.
-  private cams: { place: Place; h264: string; pcm: string }[] = [];
+  private cams: { place: Place }[] = [];
   private go2rtc?: Go2rtcProcess;
   private server?: Server;
   private callPort = 0;
@@ -176,11 +191,21 @@ export class TwoVoiceStation {
         camWaiters: [],
         ringing: false,
         camOn: false,
+        mic: false,
       });
       try {
         this.procs.mkfifo(talkFifoOf(p.id));
       } catch (e) {
         log.warn(`announcement FIFO for ${p.id} not created: ${(e as Error).message}`);
+      }
+      // Made once here, not per helper spawn: a talk.sh waiting in open() on it must find the same
+      // FIFO when a respawned helper opens it (the helper discards what queued up meanwhile).
+      if (this.micOn) {
+        try {
+          this.procs.mkfifo(micFifoOf(p.id));
+        } catch (e) {
+          log.warn(`microphone FIFO for ${p.id} not created: ${(e as Error).message}`);
+        }
       }
       if (!p.outgoingUser) {
         log.warn(`2Voice place ${p.id} has no station account yet; waiting for the device to register`);
@@ -235,7 +260,7 @@ export class TwoVoiceStation {
         old.removeAllListeners("exit");
         h.child = undefined;
         h.ringing = false;
-        h.camOn = false;
+        this.cameraOff(h);
         for (const w of h.camWaiters.splice(0)) w("the station helper is restarting");
         for (const w of [...h.tones.splice(0), ...h.switches.splice(0)]) {
           clearTimeout(w.timer);
@@ -294,6 +319,7 @@ export class TwoVoiceStation {
       STATION_IDLE_SECONDS: String(IDLE_SECONDS),
       STATION_UUID: instanceUuid(p.incomingUser, p.id),
       STATION_AUDIO_IN: talkFifoOf(p.id),
+      ...(this.micOn ? { STATION_MIC_IN: micFifoOf(p.id) } : {}),
       STATION_TALK_DTMF: this.opts.talkDtmf,
       // Hold a doorbell ring so an announcement / door press during it can answer it (the station
       // refuses new calls while it rings) and the camera can show it. A pre-warm never answers it.
@@ -319,7 +345,7 @@ export class TwoVoiceStation {
       h.child = undefined;
       h.ringing = false;
       if (h.camOn) {
-        h.camOn = false;
+        this.cameraOff(h);
         log.info(`2Voice camera ${p.name}: the helper exited, the picture ends`);
       }
       for (const w of h.camWaiters.splice(0)) w("the station helper exited");
@@ -362,13 +388,13 @@ export class TwoVoiceStation {
         } else if (ev.status === "fail") {
           // Also after an earlier ok: a camera-switch re-dial that could not be placed fails this way
           // (no CAMERA end follows), and the next request must send a fresh V.
-          h.camOn = false;
+          this.cameraOff(h);
           for (const w of h.camWaiters.splice(0)) w(ev.why || "failed");
         } else if (ev.status === "live") {
           log.info(`2Voice camera ${h.place.name}: video established`);
         } else if (ev.status === "end") {
           if (h.camOn) log.info(`2Voice camera ${h.place.name}: the picture ended`);
-          h.camOn = false;
+          this.cameraOff(h);
         }
         continue;
       }
@@ -473,6 +499,85 @@ export class TwoVoiceStation {
     return true;
   }
 
+  /** Two-way audio needs the camera stream to ride on. */
+  private get micOn(): boolean {
+    return !!(this.opts.twoWayAudio && this.opts.video);
+  }
+
+  /** Two-way audio: a viewer of the place's camera connected with a microphone (talk.sh asks before
+   *  it starts writing the place's microphone FIFO). With the place's microphone switch on, tell the
+   *  helper to open the audio of the call it holds, the app's open-audio button before you talk (or to
+   *  answer the ring the camera is showing). Returns why not, or undefined once the helper was told;
+   *  talk.sh asks again every second. Only while the camera is on: the microphone rides a view, it
+   *  never places a call. */
+  microphone(placeId: string): string | undefined {
+    if (!this.micOn) return "two-way audio is off";
+    const h = this.helpers.get(placeId);
+    if (!h?.child?.stdin?.writable) return "the station helper is not ready";
+    if (!h.camOn) return "the camera is not being viewed";
+    if (!h.mic) return "its microphone switch is off";
+    log.info(`microphone on 2Voice camera ${h.place.name}: opening the call's audio`);
+    h.child.stdin.write(HelperCommand.MICROPHONE + "\n");
+    return undefined;
+  }
+
+  /** The place's microphone switch (mqtt.ts publishes one per place with a camera). It is the app's
+   *  microphone button, so it belongs to the camera view: every view starts with it off, it can be
+   *  switched on only while the camera's picture is on, and it is off again when that is over, or
+   *  when a viewer comes anew to a picture that outlived the one before (micGone). Returns the state
+   *  it is in afterwards.
+   *  Off, a viewer's microphone is held back: it is not let in (/talk answers 503 and talk.sh keeps
+   *  asking), and if it is flowing on the call up, the helper is told to discard it ('Q'); the call's
+   *  audio stays open, as after the app's mute button. On: the helper opens the call's audio and takes
+   *  the microphone ('M'). */
+  setMicrophone(placeId: string, on: boolean): boolean {
+    const h = this.helpers.get(placeId);
+    if (!h) return false;
+    if (h.mic === on) return on;
+    if (on && !(this.micOn && h.camOn)) {
+      log.info(
+        `microphone switch of 2Voice camera ${h.place.name}: stays off, the camera is not being viewed ` +
+          `(the switch is for the call being watched, like the app's microphone button)`,
+      );
+      return false;
+    }
+    h.mic = on;
+    log.info(`microphone switch of 2Voice camera ${h.place.name}: ${on ? "on, until this view ends" : "off"}`);
+    if (on) {
+      const why = this.microphone(placeId); // sends 'M'
+      if (why) log.debug(`microphone on 2Voice camera ${h.place.name}: nothing to open now (${why})`);
+    } else if (h.child?.stdin?.writable) {
+      h.child.stdin.write(HelperCommand.MICROPHONE_OFF + "\n");
+    }
+    return on;
+  }
+
+  /** Is the place's microphone switch on? Only ever while its camera is being viewed. */
+  microphoneOn(placeId: string): boolean {
+    return !!this.helpers.get(placeId)?.mic;
+  }
+
+  // The camera's picture is off (it ended or failed, or the helper is gone): the microphone switch
+  // that was on for it goes with it.
+  private cameraOff(h: Helper) {
+    h.camOn = false;
+    this.micGone(h, "its view is over");
+  }
+
+  // The microphone switch that was on is off again, and whoever shows it is told. The one way a
+  // switch changes without a command.
+  private micGone(h: Helper, why: string) {
+    if (!h.mic) return;
+    h.mic = false;
+    log.info(`microphone switch of 2Voice camera ${h.place.name}: off again, ${why}`);
+    this.onMicrophoneOff?.(h.place.id);
+  }
+
+  /** Whether two-way audio is running for the camera streams (the option, and video on). */
+  get talkBack(): boolean {
+    return this.micOn;
+  }
+
   /** The place as an announcement target (announce.ts). */
   talkTarget(placeId: string): TalkTarget {
     return {
@@ -484,22 +589,18 @@ export class TwoVoiceStation {
 
   // ---- video (opt-in) ----
 
-  /** Serve one go2rtc stream per place with a station: `urmet_cam_<i>` -> stream.sh -> `/call?cam=i`
-   *  -> the place's helper taps its call into the camera FIFOs. False when no place can have one. */
+  /** Serve one go2rtc stream per place with a station: `urmet_cam_<i>` -> stream.sh ->
+   *  `/call?cam=i&out=<go2rtc's address>` -> the place's helper relays its call there. False when no
+   *  place can have one. */
   async startVideo(ports: Go2rtcPorts): Promise<boolean> {
     const usable = this.places.filter((p) => p.incomingUser && p.incomingPw && p.outgoingUser);
     if (!usable.length) {
       log.warn("no 2Voice place with channel + station account; 2Voice video not started");
       return false;
     }
-    // Camera i gets the same FIFO pair and go2rtc stream name as on the IPERCOM path (only one video
-    // service runs at a time, index.ts; util.camFifos; stream.sh gets the paths as arguments).
-    usable.forEach((p, i) => {
-      const f = camFifos(i);
-      this.cams.push({ place: p, h264: f.h264, pcm: f.pcm });
-      this.procs.mkfifo(f.h264);
-      this.procs.mkfifo(f.pcm);
-    });
+    // Camera i gets the same go2rtc stream name as on the IPERCOM path (only one video service runs at
+    // a time, index.ts).
+    for (const p of usable) this.cams.push({ place: p });
     log.info(`2Voice cameras: ${this.cams.map((c, i) => `[${i}] ${c.place.name}`).join(", ")}`);
     const handler: ControlHandler = (req, res) => {
       const u = new URL(req.url || "/", "http://127.0.0.1");
@@ -507,9 +608,15 @@ export class TwoVoiceStation {
       const cam = this.cams[i];
       if (!cam) return void res.writeHead(400).end("no such camera");
       if (u.pathname === "/call") {
-        // Answers once the helper took the request, so stream.sh opens the FIFOs only after the
-        // picture is on its way; 503 -> curl -f fails -> go2rtc shows the stream unavailable.
-        this.camera(i).then(
+        // Where the viewer's stream is waiting for its publisher: only ever the embedded go2rtc.
+        const out = publishAddress(u.searchParams.get("out"), ports.rtsp);
+        if (!out) {
+          log.warn(`2Voice camera [${i}] ${cam.place.name}: /call without a valid go2rtc address -> refused`);
+          return void res.writeHead(400).end("bad out");
+        }
+        // Answers once the helper took the request; 503 -> curl -f fails -> go2rtc shows the stream
+        // unavailable.
+        this.camera(i, out).then(
           () => res.writeHead(200).end("ok"),
           (e) => {
             log.warn(`2Voice camera [${i}] ${cam.place.name}: ${(e as Error).message}`);
@@ -522,18 +629,27 @@ export class TwoVoiceStation {
         this.hangup(cam.place.id);
         return void res.writeHead(200).end("ok");
       }
+      if (u.pathname === "/talk") {
+        // talk.sh (go2rtc's backchannel): a viewer of this camera has a microphone. 503 = not now; it
+        // asks again shortly, so a refusal is only worth a debug line.
+        const why = this.microphone(cam.place.id);
+        if (why) log.debug(`microphone on 2Voice camera [${i}] ${cam.place.name}: not now (${why})`);
+        return void res.writeHead(why ? 503 : 200).end(why ?? "ok");
+      }
       res.writeHead(404).end();
     };
     const { server, port } = await listenControl(handler, "2Voice control endpoint");
     this.server = server;
     this.callPort = port;
     // go2rtc: one on-demand stream per camera, hardened config (see go2rtc.ts), auto-respawned.
+    const mics = this.micOn ? this.cams.map((c) => micFifoOf(c.place.id)) : [];
     this.go2rtc = new Go2rtcProcess(() =>
-      go2rtcConfig(this.cams.length, this.callPort, ports, isDebug()),
+      go2rtcConfig(this.cams.length, this.callPort, ports, isDebug(), mics),
     );
     this.go2rtc.start();
     log.info(
-      `2Voice video ready: go2rtc api :${ports.api}, rtsp :${ports.rtsp}, webrtc :${ports.webrtc}; control :${this.callPort}; ${this.cams.length} camera(s)`,
+      `2Voice video ready: go2rtc api :${ports.api}, rtsp :${ports.rtsp}, webrtc :${ports.webrtc}; control :${this.callPort}; ${this.cams.length} camera(s)` +
+        (this.micOn ? "; two-way audio on (a viewer with a microphone can talk)" : ""),
     );
     return true;
   }
@@ -543,22 +659,25 @@ export class TwoVoiceStation {
     return this.cams.map((c) => c.place.id);
   }
 
-  /** Ask the place's helper to feed camera i: the picture of the call it has (the held ring with early
-   *  media, as the app's "view camera"; the call being viewed or held) or of a camera call it places.
-   *  Idempotent while the picture is on. */
-  private camera(i: number): Promise<void> {
+  /** Ask the place's helper to relay camera i to `out`, go2rtc's address for the stream a viewer is
+   *  waiting on: the picture of the call it has (the held ring with early media, as the app's "view
+   *  camera"; the call being viewed or held) or of a camera call it places. Asked again while the
+   *  picture is on, it is a viewer who came back (go2rtc closed the stream when the last one left and
+   *  now waits for a new publisher): the helper connects again and asks the station for a keyframe. */
+  private camera(i: number, out: string): Promise<void> {
     const cam = this.cams[i];
     const h = this.helperReady(cam.place.id);
-    if (h.camOn) return Promise.resolve();
-    // A request already in flight (two viewers racing, go2rtc restarting the producer) is joined, not
-    // repeated: re-making the FIFOs now would pull them from under the helper as it opens them.
+    // A request already in flight (two viewers racing, go2rtc restarting the stream) is joined, not
+    // repeated.
     const pending = h.camWaiters.length > 0;
     if (!pending) {
-      // (Re)make the FIFOs before the helper opens them: a stale reader-less FIFO from the previous
-      // viewer could otherwise hold the old pipe buffer.
-      this.procs.mkfifo(cam.h264);
-      this.procs.mkfifo(cam.pcm);
-      log.info(`2Voice camera [${i}] ${cam.place.name}: requesting the picture`);
+      log.info(`2Voice camera [${i}] ${cam.place.name}: ${h.camOn ? "a viewer came back" : "requesting the picture"}`);
+      // A camera that opens starts with its microphone off, also on a picture still on from the viewer
+      // before: a switch that one left on is off again, and the helper holds the microphone back.
+      if (h.camOn && h.mic) {
+        this.micGone(h, "a viewer came to its picture anew");
+        h.child!.stdin!.write(HelperCommand.MICROPHONE_OFF + "\n");
+      }
     }
     return new Promise((resolve, reject) => {
       let done = false;
@@ -575,7 +694,7 @@ export class TwoVoiceStation {
         finish("no reply from the station helper");
       }, this.t.cameraReplyMs);
       h.camWaiters.push(finish);
-      if (!pending) h.child!.stdin!.write(cameraCommand(cam.h264, cam.pcm) + "\n");
+      if (!pending) h.child!.stdin!.write(cameraCommand(out) + "\n");
     });
   }
 
