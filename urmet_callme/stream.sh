@@ -2,7 +2,7 @@
 # go2rtc exec source target: how a viewer gets a camera. go2rtc runs this when the first viewer of a
 # camera stream arrives, having set aside an address of its own for the stream ({output}) at which it
 # now waits for a publisher. This script only makes the introduction: it hands that address to the
-# control plane, which places the camera's call and passes the address on to the media helper. The
+# control plane, which asks for the camera's call and passes the address on to the media helper. The
 # helper then connects there itself and publishes the call's video and sound, as two independent
 # streams, the way the official app plays them (video-recv/campub.h).
 #
@@ -27,11 +27,15 @@ CAM="${1:?camera index}"
 OUTPUT="${2:?go2rtc output url}"
 CALL_PORT="${3:?control port}"
 
-# SECURITY: go2rtc's API is reachable on the LAN without authentication (see src/go2rtc.ts) and
-# /api/streams accepts new exec streams; exec.allow_paths pins only argv[0] to this script, so a LAN
-# client picks the arguments. Accept nothing but the shape the add-on itself generates: a camera index,
-# a port, and an address of go2rtc on THIS machine. The control plane and the helper check the address
-# again (it must be the embedded go2rtc's own), so the camera can never be published anywhere else.
+# SECURITY: these arguments come from the go2rtc config the control plane writes. Nobody outside the
+# add-on can add a stream to go2rtc: its API is on a socket inside the container, and the API port is
+# the add-on's filter, which passes no request that adds or changes one (src/go2rtcGate.ts); go2rtc
+# itself also refuses an exec source given through its API. The checks stay as a second line, should
+# that ever change: exec.allow_paths pins only argv[0] to this script, so whoever could add a stream
+# would pick the arguments. Accept nothing but the shape the add-on itself generates: a camera index,
+# a port, and an address on THIS machine. The control plane checks the address again, and as the only
+# one that knows the embedded go2rtc's port it also checks that the port is that one; the helper checks
+# the address once more. So the camera can never be published anywhere else.
 case "$CAM" in ''|*[!0-9]*) echo "urmet: refusing camera index '$CAM'" >&2; exit 1;; esac
 case "$CALL_PORT" in ''|*[!0-9]*) echo "urmet: refusing control port '$CALL_PORT'" >&2; exit 1;; esac
 case "$OUTPUT" in rtsp://127.0.0.1:*/*) ;; *) echo "urmet: refusing output '$OUTPUT'" >&2; exit 1;; esac
@@ -41,13 +45,15 @@ name="${rest#*/}"
 case "$port" in ''|*[!0-9]*) echo "urmet: refusing output '$OUTPUT'" >&2; exit 1;; esac
 case "$name" in ''|*[!0-9A-Za-z_-]*) echo "urmet: refusing output '$OUTPUT'" >&2; exit 1;; esac
 
-# Ask for the call, telling the control plane where the viewer waits. It answers at once: the call is
-# placed in the background and the helper publishes when its media is up (go2rtc waits up to its
-# starttimeout for that). It serves ONE camera at a time: a request while another camera holds the
-# slot either switches to this one or, during the ping-pong debounce, is refused with 503 -> curl -f
-# fails -> we exit and go2rtc shows the stream as unavailable.
-if ! curl -fsS -m 20 "http://127.0.0.1:${CALL_PORT}/call?cam=${CAM}&out=${OUTPUT}" >/dev/null 2>&1; then
-  echo "urmet: camera ${CAM} not available (panel busy with another camera?)" >&2
+# Ask for the call, telling the control plane where the viewer waits, and wait for what becomes of it.
+# The answer comes when the camera's call is up (the helper then publishes it), or says why there is
+# none: the place refused it (busy, unreachable...), no call came, another camera holds the one slot
+# (a request then either switches to this one or, during the ping-pong debounce, is refused), an
+# announcement is playing. Then we say why and exit, and go2rtc gives its viewer that reason at
+# once instead of a stream that never starts. An Ipercom place has 15 s to answer and its panel 25 s
+# more to call, the app's two waits; go2rtc ends us after 60 s (starttimeout, src/go2rtc.ts).
+if ! why=$(curl -sS --fail-with-body -m 55 "http://127.0.0.1:${CALL_PORT}/call?cam=${CAM}&out=${OUTPUT}" 2>/dev/null); then
+  echo "urmet: camera ${CAM} is not available: ${why:-the add-on did not answer}" >&2
   exit 1
 fi
 

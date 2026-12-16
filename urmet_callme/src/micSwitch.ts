@@ -22,7 +22,7 @@
  *                then only unmutes and mutes, at once */
 export type MicVerdict = { refuse: string } | { do: "talk" | "answer" | "open_muted" };
 
-/** Decide it. The call's audio can be run two ways (recv.c g_audio_at_answer has the measurements).
+/** Decide it. The call's audio can be run two ways (recv.c config() has the measurements).
  *  The official Android app answers a camera call listen-only and opens the audio with a re-INVITE
  *  when its microphone button is pressed; the panels seen so far stop and restart all their streams on
  *  that, so the sound drops for 1.4 s and the picture for 2.4 s in the middle of the view. With

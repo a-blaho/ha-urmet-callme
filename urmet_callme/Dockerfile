@@ -16,9 +16,10 @@ FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# go2rtc is PINNED and checksum-verified, not "latest". src/go2rtc.ts hardens its LAN-facing API with
-# go2rtc config keys (app.modules, api.allow_paths, exec.allow_paths); go2rtc silently ignores keys it
-# doesn't know, so an unpinned upgrade that renamed one would quietly re-open the API. Bump the
+# go2rtc is PINNED and checksum-verified, not "latest". src/go2rtc.ts keeps its API off the network
+# (api.listen empty, api.unix_listen: only the add-on's filter, src/go2rtcGate.ts, reaches it) and
+# hardens it with go2rtc config keys (app.modules, api.allow_paths, exec.allow_paths); go2rtc silently
+# ignores keys it doesn't know, so an unpinned upgrade that renamed one would quietly undo it. Bump the
 # version deliberately: update BOTH sha256s (sha256sum of go2rtc_linux_amd64 / go2rtc_linux_arm64
 # from the release) and re-check those keys still exist.
 ARG GO2RTC_VERSION=1.9.14
@@ -30,12 +31,25 @@ ARG GO2RTC_SHA256_ARM64=359fabade8a7a51e81a55fe6df6b0ef81764a5e1d63179577534eaaa
 # Address grammar") and recv crash-loops. liblinphone-dev alone only provides the sdp/vcard grammars.
 # Do NOT drop linphone-cli to slim the image. On Ubuntu, liblinphone-dev pulls the mediastreamer/ortp
 # dev symlinks, so recv/station link -lmediastreamer -lortp (NOT the Debian -lmediastreamer2).
+# ca-certificates is needed at run time too, and not only by curl and node: the helpers check the
+# SIP server's certificate against its bundle (video-recv/lpcommon.h, LP_ROOT_CA) and connect to
+# no server without it.
+#
+# Node comes from NodeSource's repository, checked against NodeSource's signing key, which is kept
+# here (nodesource.asc: "NSolid <nsolid-gpg@nodesource.com>", fingerprint
+# 6F71 F525 2828 41EE DAF8 51B4 2F59 B5F9 9B1B E0B4) instead of running their setup script as root at
+# every build. The source and the pin are the ones that script writes.
+COPY nodesource.asc /usr/share/keyrings/nodesource.asc
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates curl build-essential pkg-config \
       liblinphone-dev linphone-cli mediastreamer2-plugin-openh264 libopus-dev ffmpeg \
- && curl -fsSL https://deb.nodesource.com/setup_22.x -o /tmp/nodesource.sh \
- && bash /tmp/nodesource.sh \
+ && printf '%s\n' 'Types: deb' 'URIs: https://deb.nodesource.com/node_22.x' 'Suites: nodistro' \
+      'Components: main' 'Signed-By: /usr/share/keyrings/nodesource.asc' \
+      > /etc/apt/sources.list.d/nodesource.sources \
+ && printf '%s\n' 'Package: nodejs' 'Pin: origin deb.nodesource.com' 'Pin-Priority: 600' \
+      > /etc/apt/preferences.d/nodejs \
+ && apt-get update \
  && apt-get install -y --no-install-recommends nodejs \
  && command -v npm \
  && node --version \
@@ -49,14 +63,16 @@ RUN apt-get update \
       "https://github.com/AlexxIT/go2rtc/releases/download/v${GO2RTC_VERSION}/go2rtc_linux_${arch}" \
  && echo "$sum  /usr/local/bin/go2rtc" | sha256sum -c - \
  && chmod +x /usr/local/bin/go2rtc \
- && rm -rf /var/lib/apt/lists/* /tmp/nodesource.sh
+ && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 COPY package.json package-lock.json* tsconfig.json tsconfig.build.json ./
 RUN npm ci
 COPY src ./src
 COPY video-recv/recv.c ./recv.c
+COPY video-recv/recvcore.h ./recvcore.h
 COPY video-recv/station.c ./station.c
+COPY video-recv/stationcore.h ./stationcore.h
 COPY video-recv/lpcommon.h ./lpcommon.h
 COPY video-recv/talkout.h ./talkout.h
 COPY video-recv/h264tap.h ./h264tap.h

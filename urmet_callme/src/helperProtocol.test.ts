@@ -1,22 +1,31 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cameraCommand, HelperCommand, parseHelperLine, parseRecvRing, parseResult } from "./helperProtocol.js";
+import { cameraCommand, HelperCommand, parseHelperLine, parseResult, viewerCommand } from "./helperProtocol.js";
 
 // Both helpers' tone replies must parse, whatever surrounds the RESULT token.
 test("parseResult reads the station's and recv's RESULT lines", () => {
-  assert.deepEqual(parseResult("[station] RESULT 1 ok"), { digit: "1", ok: true });
+  assert.deepEqual(parseResult("[station] RESULT 1 ok"), { digit: "1", ok: true, why: "" });
   assert.deepEqual(parseResult("2026-09-23T10:00:00.123Z [recv] RESULT 2 ok"), {
     digit: "2",
     ok: true,
+    why: "",
   });
+  // a failed one says why, in the helper's words
   assert.deepEqual(parseResult("2026-09-23T10:00:00.123Z [recv] RESULT 1 fail (no call up)"), {
     digit: "1",
     ok: false,
+    why: "no call up",
+  });
+  assert.deepEqual(parseResult("RESULT 2 fail (the station ended the call)"), {
+    digit: "2",
+    ok: false,
+    why: "the station ended the call",
   });
   // recv's camera switch must match too, or its pending queue shifts onto the next door press
   assert.deepEqual(parseResult("2026-11-03T10:00:00.123Z [recv] RESULT N fail (hung up)"), {
     digit: "N",
     ok: false,
+    why: "hung up",
   });
   assert.equal(parseResult("RESULT 3 ok"), null); // '3' is sent inside a switch, never answered
   assert.equal(parseResult("[station] sent DTMF '1' (status 0)"), null);
@@ -24,8 +33,8 @@ test("parseResult reads the station's and recv's RESULT lines", () => {
 });
 
 test("parseHelperLine classifies the machine lines and leaves the rest as log", () => {
-  assert.deepEqual(parseHelperLine("RING held"), { kind: "ring", held: true });
-  assert.deepEqual(parseHelperLine("RING gone"), { kind: "ring", held: false });
+  assert.deepEqual(parseHelperLine("RING held"), { kind: "ring", status: "held", panel: "" });
+  assert.deepEqual(parseHelperLine("RING gone"), { kind: "ring", status: "gone", panel: "" });
   assert.deepEqual(parseHelperLine("CAMERA ok"), { kind: "camera", status: "ok", why: "" });
   assert.deepEqual(parseHelperLine("CAMERA fail no ring"), { kind: "camera", status: "fail", why: "no ring" });
   assert.deepEqual(parseHelperLine("CAMERA fail early media refused"), {
@@ -35,7 +44,13 @@ test("parseHelperLine classifies the machine lines and leaves the rest as log", 
   });
   assert.deepEqual(parseHelperLine("CAMERA end"), { kind: "camera", status: "end", why: "" });
   assert.deepEqual(parseHelperLine("CAMERA live"), { kind: "camera", status: "live", why: "" });
-  assert.deepEqual(parseHelperLine("[station] RESULT 2 fail"), { kind: "result", digit: "2", ok: false });
+  assert.deepEqual(parseHelperLine("[station] RESULT 2 fail"), { kind: "result", digit: "2", ok: false, why: "" });
+  assert.deepEqual(parseHelperLine("RESULT N fail (the station is ringing)"), {
+    kind: "result",
+    digit: "N",
+    ok: false,
+    why: "the station is ringing",
+  });
   // Words that merely start with a machine token are log lines (the camera line is anchored).
   assert.deepEqual(parseHelperLine("[station] camera: no ring call to show"), { kind: "log" });
   assert.deepEqual(parseHelperLine("CAMERAS are great"), { kind: "log" });
@@ -49,7 +64,6 @@ test("the stdin command alphabet is pinned", () => {
     DOOR: "1",
     GATE: "2",
     NEXT_CAMERA: "N",
-    OPEN_AUDIO: "A",
     PREWARM: "W",
     RELEASE: "H",
     TALK: "T",
@@ -57,14 +71,58 @@ test("the stdin command alphabet is pinned", () => {
     MICROPHONE_OFF: "Q",
     TALK_ON_RING: "R",
     RING_PICTURE: "E",
+    VIEWER_CAME: "K",
+    CLIP_BEGUN: "P",
     CAMERA: "V",
   });
   assert.equal(cameraCommand("rtsp://127.0.0.1:8554/abc"), "V rtsp://127.0.0.1:8554/abc");
+  // recv's V only names the viewer, and names nobody when a call is placed for an announcement
+  assert.equal(viewerCommand("rtsp://127.0.0.1:8554/abc"), "V rtsp://127.0.0.1:8554/abc");
+  assert.equal(viewerCommand(""), "V");
 });
 
-test("parseRecvRing reads recv's ring lines and nothing else", () => {
-  assert.deepEqual(parseRecvRing("RECV RING held 01010104__00"), { held: true, panel: "01010104__00" });
-  assert.deepEqual(parseRecvRing("RECV RING gone"), { held: false, panel: "" });
-  assert.equal(parseRecvRing("RING held"), null);
-  assert.equal(parseRecvRing("2026-11-05T19:53:14.977Z [recv] ring: ended ()"), null);
+test("parseHelperLine reads the camera receiver's lines", () => {
+  assert.deepEqual(parseHelperLine("RING held 01010104__00"), { kind: "ring", status: "held", panel: "01010104__00" });
+  for (const status of ["answered", "shown", "dark"] as const)
+    assert.deepEqual(parseHelperLine(`RING ${status}`), { kind: "ring", status, panel: "" });
+  assert.deepEqual(parseHelperLine("CALL answered"), { kind: "call", status: "answered", why: "" });
+  assert.deepEqual(parseHelperLine("CALL live"), { kind: "call", status: "live", why: "" });
+  assert.deepEqual(parseHelperLine("CALL over"), { kind: "call", status: "over", why: "" });
+  assert.deepEqual(parseHelperLine("CALL hangup nobody watched it for 10 s"), {
+    kind: "call",
+    status: "hangup",
+    why: "nobody watched it for 10 s",
+  });
+  assert.deepEqual(parseHelperLine("CALL hangup"), { kind: "call", status: "hangup", why: "" });
+  assert.deepEqual(parseHelperLine("TALK done 3"), { kind: "talk", seq: 3 });
+  assert.deepEqual(parseHelperLine('MESSAGE {"id":7,"type":"call_device_resp","result":4}'), {
+    kind: "message",
+    text: '{"id":7,"type":"call_device_resp","result":4}',
+  });
+});
+
+// What recv logs is stamped, so none of its log lines starts like a machine line; these are the
+// lines that would be dangerous to take for one.
+test("parseHelperLine takes no log line of the receiver's for a machine line", () => {
+  for (const line of [
+    "2026-11-05T19:53:14.977Z [recv] ring: ended ()",
+    "2026-11-05T19:53:14.977Z [recv] call ended: Call terminated",
+    "2026-11-05T19:53:14.977Z CALL over",
+    "CALL lively",
+    "CALL answered it",
+    "RING answered 01010104__00",
+    "RING shown it",
+    "RING darker",
+    "CALL overdue",
+    "CALL hangups happen",
+    "CALL",
+    "TALK done",
+    "TALK done soon",
+    "TALK done -1",
+    "MESSAGE",
+    "MESSAGE ",
+    "MESSAGES are text",
+    " CALL live",
+  ])
+    assert.deepEqual(parseHelperLine(line), { kind: "log" }, line);
 });

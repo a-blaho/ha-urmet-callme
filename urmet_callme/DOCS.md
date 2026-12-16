@@ -10,19 +10,126 @@ liblinphone + go2rtc (see below).
 
 1. **Settings → Add-ons → Add-on Store → ⋮ (top-right) → Repositories** - paste this repo's URL and
    **Add**.
-2. Find **Urmet CallMe (Unofficial)** in the store and **Install**. The first build takes a while (it
-   pulls in liblinphone + ffmpeg + go2rtc); later updates are fast.
+2. Find **Urmet CallMe (Unofficial)** in the store and **Install**. The first download takes a while
+   (the image carries liblinphone, ffmpeg and go2rtc, whether or not video is on); later updates
+   download less.
 3. **Configuration** → set your `email` / `password` → **Start**. Needs the **Mosquitto broker**
-   add-on (auto-detected) to publish entities.
+   add-on (auto-detected) to publish entities. If the log says `no MQTT broker yet`, the add-on is
+   waiting for it: start the Mosquitto broker add-on, or restart it if it is running (that registers
+   it with Home Assistant again); the add-on then goes on by itself.
 
 (For local development you can instead push the `urmet_callme/` folder onto HA's local add-ons - see
 `deploy-local.sh` - but end users install via the custom repository above.)
 
-Your entrances appear automatically as `button` entities (one per door/gate, named from your own devices). The hardware is a momentary door strike with no state feedback, so pressing a button just pulses the relay open (buzzes the door). There's no locked/unlocked state to show - the door re-latches on its own - which is why it's a stateless button rather than a lock.
+Your entrances appear automatically as `button` entities (one per door/gate, named from your own
+devices). The hardware is a momentary door strike with no state feedback, so pressing a button just
+pulses the relay open (buzzes the door). There's no locked/unlocked state to show - the door
+re-latches on its own - which is why it's a stateless button rather than a lock.
+
+On Ipercom a press is one request to the intercom, sent once, as the official app does. If the
+intercom refuses it or does not answer within 15 seconds, the add-on logs it (`open … FAILED` and
+the reason) and leaves it at that: it does not try again by itself, so a door never opens twice, or
+long after the press. Press again.
+
+### Activations (a staircase light, other switches)
+
+Some installations have more to switch than their entrances: a staircase light, a second lock, a
+garden light. The official app lists these as **Activations**, and the add-on makes each one a
+`button` entity on the place's device, named the way the intercom names it. The default activation
+of a 1760/16 2Voice station, which the station calls `A-007`, is named *Staircase light*, as in the
+app. A press is one request to the intercom, sent once, like a door press. A press that comes while
+the one before is still waiting for its answer is ignored, as on the app's screen. The log has the
+outcome (`activate … OK`, or `FAILED` and the reason).
+
+They are there only where the app shows them: an Ipercom system whose gateway runs software 8.0 or
+later, or a 2Voice 1760 station on firmware 1.2.0-10 or later (1760/16 family) or 4.3.0_98 or later
+(1760/31 family). No other model has them, an installation with none has no such buttons, and
+neither has a place the app shows as "uncontactable" (below). The add-on reads the lists once, at
+the end of its start, so that an intercom that is slow to answer holds nothing else up. The log
+says what it found (`… N activation(s): …`) and, for Ipercom, the gateway's software version
+(`gateway(…) resolved = … software …`). After a change to the installation, restart the add-on.
+Like the app, the add-on checks the place again at every press: one that no longer offers
+activations (the cloud has since marked it "uncontactable", say) gets no request, and the log says
+why.
+
+### When the add-on cannot connect
+
+At start the add-on logs in to the Urmet cloud and asks your intercom for its entrances. When that
+fails for a reason that can pass (no network yet after a power cut, the cloud not answering or
+answering with a server error, the intercom not reachable), the add-on stays up and tries again:
+after 5, 10, 20 and 40 seconds, then once a minute, for as long as it takes. The log has a
+`cannot start yet (attempt …): …; trying again in … s` line for every attempt, and **Open Web UI**
+shows the latest reason until the add-on is connected. The entities stay unavailable until then.
+
+When the cloud refuses the login, the add-on does not try again, because it would only send the
+same login over and over. The log and the **Open Web UI** page say which it is and what to do:
+
+- **wrong email or password:** correct them under **Configuration** and restart the add-on;
+- **the account is not active:** open the activation link Urmet sent you by e-mail, then restart
+  the add-on;
+- **the account is being deleted:** enter another account under **Configuration** and restart.
+
+Until you restart it the add-on shows as running and does nothing. The same page says so when the
+add-on has no email and password yet.
+
+The same happens to an add-on that is already running when the cloud starts to refuse its login,
+for example after you changed the password in the app. It goes on working until it next has to
+reconnect to Urmet (its connection is dropped from time to time, every few days on the
+installation measured), and at that reconnect it stops: the entities become unavailable, and the
+log and the **Open Web UI** page say why. Correct the configuration and restart the add-on.
+
+The add-on reaches Urmet's cloud and Urmet's SIP server over TLS and checks the server's
+certificate against the public certificate authorities every time, on the connections that set up
+the camera and 2Voice calls too. A server that fails the check is not talked to. At start that is
+one more reason the add-on tries again; for a camera or a 2Voice call the log has `SSL handshake
+failed : X509 - Certificate verification failed`. It should not happen on an ordinary network. If
+it does, look at the date and time of the Home Assistant machine first: with a wrong clock every
+certificate looks run out or not yet valid.
+
+### A place the app shows as "uncontactable"
+
+Some intercoms are installed without a power supply of their own; Urmet's app calls it *high rise
+block mode*. The cloud marks such a place, the official app shows it as an *uncontactable
+location* and offers no call to it: the intercom can ring you, and that is all. The add-on reads
+the same mark, at start and every time it reconnects to Urmet, and treats the place the same way:
+
+- its **doorbell** works as usual;
+- its **door and gate buttons, announcements, microphone switch** and the other entities that
+  would start a call read *unavailable* in Home Assistant, the add-on places no call to it, and a
+  card with its **camera** shows `error` and `… the place only receives calls` instead of waiting
+  for a picture;
+- a **2Voice** place can still be acted on **while it rings**. For as long as the add-on holds the
+  ring, the place's entities are available: a door or gate press or an announcement answers the
+  ring, as on the app's screen for an incoming call, and the camera shows it. When the ring is over
+  they are unavailable again;
+- it has no **activations**, as in the app: the add-on does not ask for them, and a press of one
+  that was listed before the place was marked is not sent, ringing or not.
+
+The log names such a place at start (`… the cloud lists it as one that only receives calls`). The
+start does not depend on such a place: if its intercom does not answer, the add-on gives up on it
+after the usual wait (about 15 seconds) and starts without its entrances, and its doorbell works.
+The mark is Urmet's and says how the device was installed; the add-on does not set it and cannot
+change it. If it is not what you expect, Urmet's customer service is the place to ask.
+
+An automation that opens the door when such a place rings should press the button a moment after
+the doorbell event (a `delay` of a second, or a `wait_template` on the button's state), not in the
+same instant: the button becomes available when the add-on holds the ring, which can be a
+fraction of a second after the event. Nobody who works on the add-on has such an installation, so
+this is built from the app's behaviour and not yet tried on one: if you have one, a `debug` log of
+a ring and a press is very welcome.
 
 ### Doorbell (event entity)
 
-Each entrance/panel gets its own **doorbell `event` entity** (`device_class: doorbell`, named from your own devices - one _"… doorbell"_ per entrance) that fires a **`ring`** event when **that** panel rings - routed to the correct door by its topological code, so an automation can open the matching camera. The event's attributes include `caller`, `topological_code`, and `matched`. When the ring carries a `Subject` header, the event also has `caller_id` and `caller_type`, the calling device as the intercom names it. On a 2Voice station every ring comes from the indoor station, so its one doorbell fires for all entrance panels; `caller_id` is what tells them apart (for example `mcp` and `mcs` on a two-panel 1760/16). The add-on logs the id with each ring (`DOORBELL RING … [callingstation_caller mcs]`), so ring each panel once to learn its id, then condition on it:
+Each entrance/panel gets its own **doorbell `event` entity** (`device_class: doorbell`, named from
+your own devices - one _"… doorbell"_ per entrance) that fires a **`ring`** event when **that**
+panel rings - routed to the correct door by its topological code, so an automation can open the
+matching camera. The event's attributes include `caller`, `topological_code`, and `matched`. When
+the ring carries a `Subject` header, the event also has `caller_id` and `caller_type`, the calling
+device as the intercom names it. On a 2Voice station every ring comes from the indoor station, so
+its one doorbell fires for all entrance panels; `caller_id` is what tells them apart (for example
+`mcp` and `mcs` on a two-panel 1760/16). The add-on logs the id with each ring
+(`DOORBELL RING … [callingstation_caller mcs]`), so ring each panel once to learn its id, then
+condition on it:
 
 ```yaml
 triggers:
@@ -31,17 +138,26 @@ triggers:
 conditions:
   - condition: template
     value_template: "{{ trigger.to_state.attributes.caller_id == 'mcp' }}"
-``` Each ring is recorded in the HA logbook; automations trigger on the event.
+```
 
-**Important - this only works when your indoor monitor is set to "remote".** The panel forwards the ring to the CallMe account only in remote mode; in home mode it rings locally and nothing reaches the add-on (or the app). Set the monitor to remote for HA to receive doorbell rings.
+Each ring is recorded in the HA logbook; automations trigger on the event.
 
-The add-on never answers the doorbell call for the ring notification (no media needed), so your phone is undisturbed. Disable the feature with the `doorbell` option. The camera video stream is a separate, opt-in feature (see **Video** below). Past rings are visible in the doorbell event's history (HA logbook).
+**Important - this only works when your indoor monitor is set to "remote".** The panel forwards the
+ring to the CallMe account only in remote mode; in home mode it rings locally and nothing reaches
+the add-on (or the app). Set the monitor to remote for HA to receive doorbell rings.
+
+The add-on never answers the doorbell call for the ring notification (no media needed), so your
+phone is undisturbed. Disable the feature with the `doorbell` option. The camera video stream is a
+separate, opt-in feature (see **Video** below). Past rings are visible in the doorbell event's
+history (HA logbook).
 
 ### Video (optional, experimental)
 
 Set `video: true` to stream your entrance cameras into HA. The add-on embeds a real SIP/media
-engine (liblinphone) plus **go2rtc**, and exposes one stream per camera. Video pulls in the heavier
-media stack (liblinphone + ffmpeg + go2rtc), so the first build takes a while on modest hardware.
+engine (liblinphone) plus **go2rtc**, and exposes one stream per camera. Both are in the image
+either way. With video on, go2rtc runs, and so does the camera helper of an Ipercom intercom (a
+2Voice station's helper runs either way: it opens the doors), which takes more memory and
+processor time.
 
 **View the cameras with the [WebRTC Camera](https://github.com/AlexxIT/WebRTC) card (HACS), not a
 Generic Camera.** HA's built-in Generic Camera / `stream` (HLS) worker re-pulls the stream through
@@ -64,19 +180,29 @@ is the path that works.
 
    **Already run your own go2rtc add-on?** It owns ports `1984`/`8554`/`8555`, so set
    `go2rtc_api_port` / `go2rtc_rtsp_port` / `go2rtc_webrtc_port` in this add-on's **Configuration**
-   options (turn on **Show unused optional configuration options** to see them) to free ports (e.g. `11984`/`18554`/`18555`) and point the card's `server:` at the API port
-   you set. Both go2rtc instances then coexist.
+   options (turn on **Show unused optional configuration options** to see them) to free ports (e.g.
+   `11984`/`18554`/`18555`) and point the card's `server:` at the API port you set. Both go2rtc
+   instances then coexist.
 
    **Point the card at the add-on's go2rtc (`server: …:1984`), not at HA's built-in go2rtc via a
-   `url: rtsp://…:8554` source.** The add-on's go2rtc waits for the video track before answering, so
-   the first open comes up cleanly; routing through HA's go2rtc instead was unreliable (intermittent
-   black on a fresh open, needing a page refresh). The add-on runs with **host networking** precisely
-   so its go2rtc advertises a reachable WebRTC address - without that the media path can't connect and
-   you get a black screen ~half the time.
+   `url: rtsp://…` source** (the RTSP port answers only the host itself, see below). The add-on's
+   go2rtc waits for the video track before answering, so the first open comes up cleanly; routing
+   through HA's go2rtc instead was unreliable (intermittent black on a fresh open, needing a page
+   refresh). The add-on runs with **host networking** precisely so its go2rtc advertises a reachable
+   WebRTC address - without that the media path can't connect and you get a black screen ~half the
+   time.
+
+**Which stream is which camera.** The streams are numbered from `urmet_cam_0`: first the entrance
+panels of your Ipercom places, in the order the intercom lists them, then one for each 2Voice
+place. The log names them at every start (`video ready: … urmet_cam_0 = Front, urmet_cam_1 =
+Garage`). An account with places of both kinds has the cameras of all of them. The Ipercom
+cameras share one call, so one of them is on at a time (see below); every 2Voice place has a call
+of its own, so its camera can be watched beside an Ipercom one or another 2Voice place's.
 
 Audio plays after a **one-click unmute** (browser autoplay policy) - telephone quality (the intercom
-call's own 8 kHz sound), enough to hear a visitor. go2rtc's own stream pages at `http://<your-ha-host>:1984`
-also play every stream (handy for testing); its config/log/add-stream pages are disabled (see below).
+call's own 8 kHz sound), enough to hear a visitor. go2rtc's own stream pages at
+`http://<your-ha-host>:1984` also play every stream (handy for testing); its config/log/add-stream
+pages are disabled (see below).
 
 **Sound that starts on its own.** Where the browser or app does allow sound without a tap, the card
 can still open muted: it watches whether it is on screen, that makes it try to play before the stream
@@ -85,13 +211,19 @@ card turns the watcher off, and the sound then starts by itself. Confirmed in th
 on an iPad, with **Audio** unticked under its Settings → Companion App → Debugging → WKWebView Media
 Playback. The card then keeps streaming when it is scrolled out of view, so give it a view of its own.
 
-**What is reachable on your LAN.** With video on, the add-on's go2rtc listens on the host network
-without a password (the WebRTC card cannot send one), so it is locked down instead: only the
-modules and API paths the card and the stream pages need are enabled, the stream list and player
-pages work but the config editor, log, restart and exit endpoints do not exist, and the only
-program go2rtc is allowed to run is the add-on's own stream script. Anyone on your LAN can still
-*watch* the cameras through port `1984`/`8554`, exactly as they could through the card, so keep
-the add-on on a trusted network. The API port is not something to forward from the internet.
+**What is reachable on your LAN.** With video on, the API port (`1984`) answers on the host network
+without a password (the WebRTC card cannot send one). go2rtc itself is not on it: its API answers
+the add-on alone, and the port is the add-on's own, which passes on only what the card and go2rtc's
+stream pages ask for, and only for the add-on's streams (`urmet_cam_<n>`). Through it nobody can
+change, add or remove a stream or make go2rtc fetch anything; the config editor, log, restart and
+exit endpoints are not there, and the only programs go2rtc is allowed to run are the add-on's own
+stream script and, with `two_way_audio`, its microphone script. Anyone on your LAN can still
+*watch* the cameras through that port, exactly as they could through the card, so keep the add-on
+on a trusted network. The API port is not something to forward from the internet. The RTSP port
+(`8554`) answers the host itself only: something that runs on the Home Assistant host can take a
+camera at `rtsp://127.0.0.1:8554/urmet_cam_<n>`, nothing on another machine can.
+The **Open Web UI** page has a port of its own (`8098`), and that one answers Home Assistant
+only: opened directly, it says so and shows nothing.
 With `two_way_audio` on, a stream can also carry a microphone. The entrance panel hears it only
 while that camera's microphone switch is on, and the switch is a Home Assistant entity that is off
 except during a camera call in which someone turned it on. For as long as it is on, though, a
@@ -107,16 +239,28 @@ add-on (the same stream unmutes fine on desktop). Video on mobile is reliable; a
 warms up, then the image appears - so give a freshly-opened camera ~10 s. At night the scene may
 also simply be dark.
 
-**One camera at a time.** The door system serves **one video call at a time**, so the add-on shows
-one camera at a time. Opening a camera takes about 5–6 s to the first picture (the panel's INVITE
-plus its keyframe), and switching to the other camera about 6–7 s: the add-on hangs up the current
-call, waits for the panel to confirm, and places the next one, the same sequence the official app
-uses. Going **back** to a camera you left less than ~10 s ago is faster (~2 s) because the call is
-still up and is reused. So:
+**One camera at a time (Ipercom).** An Ipercom system serves **one video call at a time**, so the
+add-on shows one of its cameras at a time. Opening a camera takes about 5–6 s to the first picture
+(the panel's INVITE plus its keyframe), and switching to the other camera about 6–7 s: the add-on
+hangs up the current call, waits for the panel to confirm, and places the next one, the same
+sequence the official app uses. Going **back** to a camera you left less than ~10 s ago is faster
+(~2 s) because the call is still up and is reused. So:
 
 - If you want **both** cameras, put them on **separate dashboard views/tabs** so only one streams
   at a time. Two always-visible cards aren't recommended - they would keep displacing each other,
   and only one can be live.
+
+**When a camera cannot be shown (Ipercom).** The entrance's gateway answers the add-on's request
+for a camera before the panel calls, and the add-on reads that answer the way the official app does.
+When the gateway refuses (the camera is busy, the panel cannot be reached, …), the card shows
+`error` and the reason as soon as the gateway has said so, for example
+`… camera 0 is not available: the place refused the call: busy (result 4)`, and the add-on's log has
+the same reason. When the gateway accepts and the panel then does not call within 25 s, or the
+gateway does not answer within 15 s, the attempt ends the same way. The add-on does not ask a second
+time by itself, and neither does the app: open the camera again. Only a card whose picture was
+already running when its call ended reconnects on its own. The same line appears when the one camera
+call is in use: `another camera was opened in its place a moment ago` (two cards displacing each
+other) or `an announcement is playing on another camera`.
 
 The stream carries the visitor's sound (**one-way audio**) by default. To talk back from the card,
 turn on [two-way audio](#two-way-audio-experimental).
@@ -135,21 +279,23 @@ places a new call a few seconds later, so pressing hang up while keeping the car
 
 **"… next camera" button (2Voice).** A 2Voice station with more than one entrance panel shows them
 one at a time on the same camera call, and the official app switches between them with an in-call
-tone. With video on, each 2Voice place gets a **"… next camera"** `button`: open the camera first, then
-press it to move to the next panel. Like the app, the add-on sends the station's next-camera tone (`3`)
-on the call you are watching, so the picture changes within a second or two. The station only switches
-while the call's sound is off. When the sound is on (`video_2voice_audio`, or after an announcement on
-the camera call), a press **calls the station again** instead: the picture holds for a few seconds, and
-the station's relays click. While a panel is shown, the door/gate buttons open *that* panel's door and gate
-(the tone goes on the camera call). A door/gate press with the camera closed always reaches the first
-panel, and a new camera call always starts on it. The station may cycle through empty positions as
-well (a 1760/16U with two cameras cycles four: two cameras, then a frozen and a black picture), so keep
-pressing to get back to the first panel. The button does nothing when no call is up (the log says so)
+tone. With video on, each 2Voice place gets a **"… next camera"** `button`: open the camera first,
+then press it to move to the next panel. Like the app, the add-on sends the station's next-camera
+tone (`3`) on the call you are watching, so the picture changes within a second or two. The station
+only switches while the call's sound is off. When the sound is on (`video_2voice_audio`, or after an
+announcement on the camera call), a press **calls the station again** instead: the picture holds for
+a few seconds, and the station's relays click. While a panel is shown, the door/gate buttons open
+*that* panel's door and gate (the tone goes on the camera call). A door/gate press with the camera
+closed always reaches the first panel, and a new camera call always starts on it. The station may
+cycle through empty positions as well (a 1760/16U with two cameras cycles four: two cameras, then a
+frozen and a black picture), so keep pressing to get back to the first panel. The button does
+nothing when no call is up (the log says so)
 ([#20](https://github.com/a-blaho/ha-urmet-callme/issues/20)).
 
 Like the app, each switch is followed by a **3 s pause** (the app hides its door slider and next arrow
 meanwhile): a door/gate press or another "next camera" during it waits until the pause is over, then
-goes out on the panel now shown.
+goes out on the panel now shown. Presses and switches go out in the order you made them, one at a
+time, so a door press made before a "next camera" opens the entrance that was shown when you pressed.
 
 **Opening another entrance from an automation (2Voice).** Nobody has to watch the stream: with video
 on, the **"… ready"** button opens the camera call itself (sound off, like the app's camera screen), and
@@ -220,9 +366,12 @@ the hold window, the call releases on its own.
 the add-on never holds two. While the camera is open, a door/gate press sends its tone on the live
 camera call (as the app does when you unlock while viewing), so the picture stays up; a press during
 the camera's call setup waits for the media and goes out then. When no camera call is up, the press
-uses the door helper's own call as before. A camera about to connect first releases a call the door
-helper is holding (a "… ready" pre-warm, or the short keep-alive after an unlock), and "… ready" does
-nothing while the camera is up - the call is already there. This mirrors the app's behaviour and is
+uses the door helper's own call as before. A camera opened while the door helper has a call up shows
+that call when it carries a picture (a ring that was answered, a camera call, or a door call with
+video, as a cloud-listed station's is); a call with sound only (a "… ready" pre-warm, or the short
+keep-alive after an unlock) is ended for the camera's own call, once what uses it is done (an
+announcement that plays, a press that waits for it), and "… ready" does nothing while the camera is
+up - the call is already there. This mirrors the app's behaviour and is
 confirmed on a cloud-listed 2Voice station: the gate opened and the video continued uninterrupted. If
 a press during a preview does not open the door on yours, please open an issue with a
 `log_level: debug` log (the `[station] sent DTMF …` line shows the tone going out).
@@ -243,7 +392,9 @@ Two things are needed on the Home Assistant side, both browser rules rather than
 microphone only then), and you have to allow the microphone when the browser asks.
 
 Each camera gets a **"… microphone"** `switch` entity: the add-on's version of the app's microphone
-button. Give the card the microphone and put the switch next to it:
+button. (Options take effect when the add-on is restarted; with `two_way_audio` or `video` off, the
+add-on removes these switches from Home Assistant at its next start, so none is left that does
+nothing.) Give the card the microphone and put the switch next to it:
 
 ```yaml
 type: custom:webrtc-camera
@@ -334,12 +485,13 @@ that echo fairly well; if the visitor hears themself, use headphones.
 only on a camera *entity* whose integration declares the feature, and this add-on's cameras are go2rtc
 streams, not entities. The WebRTC Camera card is the way to talk.
 
-In the log, a conversation shows as `[video]`/`[2voice] microphone switch of …: on, until this call
-ends` (`off` when you switch it off, `off again, …` when the call took it along or a card was opened
-anew, and `stays off` when it was pressed with no camera on view), `microphone on …: through to the panel` or
-`opening the call's audio`,
-the helper's `[recv]`/`[station] microphone: …` lines (the open-audio step, or the ring it answered),
-and `[atap] microphone: audio arriving …`, a level line every 10 s, and a closing `session over`
+In the log, a conversation shows as
+`[video]`/`[2voice] microphone switch of …: on, until this call ends` (2Voice:
+`on, until this view ends`; `off` when you switch it off, `off again, …` when the call took it along
+or a card was opened anew, and `stays off` when it was pressed with no camera on view),
+`microphone on …: through to the panel` or `opening the call's audio`, the helper's
+`[recv]`/`[station] microphone: …` lines (the open-audio step, or the ring it answered), and
+`[atap] microphone: audio arriving …`, a level line every 10 s, and a closing `session over`
 summary: how much audio arrived, its peak level, and how much was dropped as backlog. A peak near 0%
 means the browser sent silence (a muted or wrong microphone); no `audio arriving` line at all means
 the browser sent nothing (no HTTPS, or the microphone was not allowed). The `format check` line
@@ -365,16 +517,31 @@ data:
   log says which). `announce_tts_language` picks the language; without it the engine speaks Home
   Assistant's default language, so an English sentence on a Slovak system comes out in a Slovak voice.
 - **An `http://` or `https://` URL** of an audio file (mp3, wav, ogg, ...) is played as-is, e.g. a
-  pre-recorded chime or message.
+  pre-recorded chime or message. The add-on fetches the whole file before it plays (up to 32 MB,
+  within 20 seconds, following up to 5 redirects), so a stream that never ends (a radio station)
+  is not played. The server of an `https://` one must have a certificate a browser would accept
+  for its name: one that does not (a self-signed one, say) is refused, and the log says why. An
+  address on the Home Assistant host itself (`localhost`, `127.0.0.1`), on Home Assistant's
+  internal network (Home Assistant itself excepted) or a link-local one is refused, also when a
+  redirect leads there. Addresses on your own network work: for a file in Home Assistant's `www`
+  folder, use the host's address on your network, e.g. `http://192.168.1.10:8123/local/chime.mp3`.
 
-**On 2Voice:** when nobody is watching the camera, the add-on places the same silent `auto_insertion`
-call the door button uses, sends the station the "open audio" tone (`4`, as the app does before you
-talk; `announce_open_audio`), plays the clip into the call, and then holds the call for
+**One at a time.** An announcement sent while another one plays, or waits to, waits its turn:
+announcements to the same 2Voice place, or to any camera of your Ipercom system (they share the one
+camera call), play one after another, each to its end, in the order they were sent. One that fails
+lets the next one go: at once when its audio cannot be had (an address that is gone), and as soon as
+its call is known not to come, which a 2Voice station does not say: there the next one waits up to
+50 s. Up to five can wait; one sent while five are waiting is dropped, and the log says so
+(`dropped, 5 announcements are waiting their turn already`).
+
+**On 2Voice:** when nobody is watching the camera, the add-on places the same silent call the door
+button uses, sends the station the "open audio" tone (`4`, as the app does before you talk;
+`announce_open_audio`), plays the clip into the call, and then holds the call for
 `door_open_2voice_keepalive` seconds, so a door press right after is instant. While the camera is
 being viewed the clip goes out on the camera call instead, after the same "open audio" tone (from then
-on, "next camera" on that call has to call the station again); if you open the camera while an
-announcement is starting, it is played again from the start on the camera call. A new announcement
-replaces one still playing, and clips are cut at `announce_max_seconds`.
+on, "next camera" on that call has to call the station again). A camera opened while a clip plays
+shows that call when it carries a picture, and otherwise comes up once the clip is over. Clips are
+cut at `announce_max_seconds`.
 
 **While the station is ringing** (someone just pressed the bell), it refuses every new call. An
 announcement - or a door/gate press - sent during the ring then **answers the ring call** and plays on
@@ -388,48 +555,58 @@ so your phones keep ringing too (this needs `video: true`). An announcement or d
 that same call, and the picture stays. When the ring ends, the stream stops; opening the camera again
 places a normal camera call.
 
-Confirmed on a cloud-listed 2Voice station
-([issue #19](https://github.com/a-blaho/ha-urmet-callme/issues/19)); the camera during a ring is new and
-not yet confirmed. Please report how it behaves on yours there, with the add-on log of one announcement -
-every step is logged at the default `info` level (see [Logging](#logging)).
+Confirmed on a cloud-listed 2Voice station ([issue
+#19](https://github.com/a-blaho/ha-urmet-callme/issues/19)); the camera during a ring is new and not
+yet confirmed. Please report how it behaves on yours there, with the add-on log of one announcement
+- every step is logged at the default `info` level (see [Logging](#logging)).
 
-**On Ipercom** ([issue #24](https://github.com/a-blaho/ha-urmet-callme/issues/24)) an announcement plays
-on that panel's **camera call**, so it needs `video: true`; the entity is named after the camera. If
-the camera is not being viewed, the add-on calls it for the clip (exactly as opening the camera does).
-It then opens the call's audio the way the official app's "open audio" button does (the call is
-renegotiated with two-way audio), waits `announce_ipercom_delay` seconds (default 5: the panel switches
-its speaker on only a few seconds after the audio opens, and anything played before that is lost),
-plays the clip, and hangs up about 10 s after the clip ends if nobody is watching. So an Ipercom
-announcement is heard about 8-10 s after it is sent. If the start of your messages is cut off, raise
-the delay; if your panel speaks sooner, lower it. If you are watching that camera, the clip goes out on the call you are watching. If you
-are watching *another* camera, that view is switched to the announcing panel (there is one camera call
-at a time), and other cameras cannot be opened until the clip has played. `announce_open_audio` does
-not apply to Ipercom. **During a doorbell ring** a panel ignores camera calls, so an announcement to the ringing panel
-**answers the ring call** and plays on it instead, so an automation can reply to a visitor right away.
-Answering takes the call, so the CallMe app on your phones stops ringing, just as when someone answers
-it. An announcement to another panel does not disturb the ring.
+**On Ipercom** ([issue #24](https://github.com/a-blaho/ha-urmet-callme/issues/24)) an announcement
+plays on that panel's **camera call**, so it needs `video: true`; the entity is named after the
+camera. If the camera is not being viewed, the add-on calls it for the clip (exactly as opening the
+camera does). It then opens the call's audio the way the official app's "open audio" button does
+(the call is renegotiated with two-way audio), waits `announce_ipercom_delay` seconds (default 5:
+the panel switches its speaker on only a few seconds after the audio opens, and anything played
+before that is lost), plays the clip, and hangs up about 10 s after the clip ends if nobody is
+watching. So an Ipercom announcement is heard about 8-10 s after it is sent. If the start of your
+messages is cut off, raise the delay; if your panel speaks sooner, lower it. If you are watching
+that camera, the clip goes out on the call you are watching. If you are watching *another* camera,
+that view is switched to the announcing panel (there is one camera call at a time), and other
+cameras cannot be opened until the clip has played (with several in line, until the last one has).
+`announce_open_audio` does not apply to Ipercom. **During a doorbell ring** a panel ignores camera
+calls, so an announcement to the ringing panel **answers the ring call** and plays on it instead, so
+an automation can reply to a visitor right away. Answering takes the call, so the CallMe app on your
+phones stops ringing, just as when someone answers it. An announcement to another panel does not
+disturb the ring, and none of its clip reaches the ringing panel.
 
-**The camera during a ring** shows the ring call itself, the way the official app's "view camera" button
-on its incoming-call screen does: the panel streams the picture while the call keeps ringing, so your
-phones keep ringing too, and an automation can take a snapshot on the doorbell event without a separate
-call. Like any camera call it starts black: the picture appeared about 10 s after the camera was opened
-on a tested panel, so a snapshot automation should keep the stream open and wait that long (a ring lasted
-about 30 s there). An announcement then answers that same call. When the ring ends, the stream stops; opening the
-camera again places a normal camera call.
+**The camera during a ring** shows the ring call itself, the way the official app's "view camera"
+button on its incoming-call screen does: the panel streams the picture while the call keeps ringing,
+so your phones keep ringing too, and an automation can take a snapshot on the doorbell event without
+a separate call. Like any camera call it starts black: the picture appeared about 10 s after the
+camera was opened on a tested panel, so a snapshot automation should keep the stream open and wait
+that long (a ring lasted about 30 s there). An announcement then answers that same call. When the
+ring ends, the stream stops; opening the camera again places a normal camera call.
 
 ## Options
 
 The Configuration page shows the everyday options. The rest are optional, with sensible defaults; turn
 on **Show unused optional configuration options** to set one.
 
+Options take effect when the add-on is restarted. An entity that belongs to an option exists only
+while the option is on: the doorbell events (`doorbell`), the "… hang up" and "… next camera" buttons
+and the Ipercom cameras' "… announce" entities (`video`), the "… microphone" switches
+(`two_way_audio` with `video`). With the option off the add-on removes them from Home Assistant at
+its next start, so none is left that does nothing, and publishes them again when it is back on
+(as new entities: a name or area you gave one in Home Assistant is not kept).
+
 | Option                                         | Notes                                                                                                                                          |
 | ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | `email`, `password`                            | Your Urmet CallMe app login                                                                                                                    |
-| `doorbell`                                     | Expose a doorbell `event` entity per panel (default `true`; requires monitor set to "remote")                                                  |
+| `doorbell`                                     | Expose a doorbell `event` entity per panel (default `true`; requires monitor set to "remote"). `false` removes the entities                    |
 | `video`                                        | Stream entrance cameras via embedded liblinphone + go2rtc (default `false`)                                                                    |
 | `video_2voice_audio`                           | 2Voice: open the station's sound on every camera call, for the entrance sound; "next camera" then re-dials (default `false`)                   |
 | `two_way_audio`                                | With `video`: talk to the visitor from a camera card with a microphone, while the camera's "… microphone" switch is on; it is off at the start of every call (default `false`) |
 | `two_way_audio_open_at_start`                  | Ipercom, with `two_way_audio`: answer camera calls with the audio open, so the microphone switch only mutes and unmutes and nothing pauses; `false` = listen-only until the microphone is switched on, as in the Android app (default `true`) |
+| `go2rtc_api_port` / `go2rtc_rtsp_port` / `go2rtc_webrtc_port` | With `video`: the ports of the add-on's go2rtc (defaults `1984`, `8554`, `8555`). The card connects to the API port; RTSP answers the host itself only. Change them when another go2rtc already uses them (see *Video*) |
 | `door_open_2voice_keepalive`                   | 2Voice: seconds to keep the call open after an unlock so a follow-up (e.g. door → gate) is instant (default `4`; `0` = a fresh call per press) |
 | `door_open_2voice_prewarm_hold`                | 2Voice: seconds a **"… ready"** (pre-warm) button press keeps the call open, so a following door/gate press is instant (default `15`)          |
 | `announce_tts_engine`                          | Announcements: TTS entity for spoken messages, e.g. `tts.piper` (default: the first one Home Assistant has)                                    |
@@ -437,16 +614,29 @@ on **Show unused optional configuration options** to set one.
 | `announce_open_audio`                          | 2Voice announcements: send the "open audio" tone (`4`) before the clip, as the app does (default `true`)                                       |
 | `announce_max_seconds`                         | Announcements: cut clips at this length (default `30`, max `120`)                                                                              |
 | `announce_ipercom_delay`                       | Ipercom announcements: seconds of silence before the clip, while the panel's speaker switches on (default `5`, `0`-`15`)                      |
-| `mqtt_url` / `mqtt_username` / `mqtt_password` | Optional; omit to use the HA MQTT service automatically                                                                                        |
+| `mqtt_url` / `mqtt_username` / `mqtt_password` | Optional; omit to use the HA MQTT service automatically. An address names its scheme (`mqtt://host:1883`, `mqtts://host:8883`): one that does not is named in the log, and the HA MQTT service is used. A login written in the address (`mqtt://user:password@host:1883`) goes before `mqtt_username` / `mqtt_password`, which are the simpler place for it |
 | `log_level`                                    | `debug` / `info` (default) / `warn` / `error`                                                                                                  |
 
 ## Logging
 
-Everything is logged to the add-on log, timestamped and tagged by component
-(`[main] [cloud] [callme] [sip] [mqtt] [video]`, plus `[recv]` from the video receiver):
+Everything is logged to the add-on log, timestamped and tagged by component (`[main]`, `[cloud]`,
+`[sip]`, `[ipercom]`, `[mqtt]`, `[video]`, `[2voice]`, `[announce]` and a few more); the media
+helpers' lines are tagged `[recv]` (the Ipercom cameras), `[station]` (a 2Voice station) and `[tap]`,
+`[atap]`, `[pub]` (the picture, the sound and the stream on their way to go2rtc):
 
-- `info` (default): login, SIP registration, gateway resolution, discovered entrances, every open (which door + result), MQTT connect, reconnects, inbound calls.
-- `debug`: full SIP request/response trace, cloud HTTP calls, message bodies - useful for diagnosing. Inbound calls (if the panel ever forwards to this account) log a `[sip] INBOUND CALL: …` line. With video on, the media helper also logs liblinphone's warnings, the audio level reaching the FIFO once a second (`[atap] audio ~1s: …`) and the audio RTP/RTCP counters every 5 s (`[recv] audio rtp: …`); every camera call logs its negotiated directions and ends with an audio packet total, so a silent camera can be told apart as "the panel sent no audio" versus "audio arrived but was not decoded". liblinphone's full SIP/media trace is not part of `debug` (at a hundred lines a second it pushes everything else out of the log); a developer build gets it with `RECV_TRACE=1` / `STATION_TRACE=1` in the container's environment.
+- `info` (default): login, SIP registration, gateway resolution (with the gateway's software
+  version), discovered entrances and activations, every open and every activation (which one +
+  result), MQTT connect, reconnects, inbound calls.
+- `debug`: full SIP request/response trace, cloud HTTP calls, message bodies - useful for
+  diagnosing. Inbound calls (if the panel ever forwards to this account) log a
+  `[sip] INBOUND CALL: …` line. With video on, the media helper also logs liblinphone's warnings,
+  the panel's sound on its way to the viewer once a second (`[atap] audio ~1s: …`: its level, and
+  how much of it went out and how much was dropped because go2rtc was not reading) and the audio
+  RTP/RTCP counters every 5 s (`[recv] audio rtp: …`); every camera call logs its negotiated
+  directions and ends with an audio packet total, so a silent camera can be told apart as "the panel
+  sent no audio" versus "audio arrived but was not decoded". liblinphone's full SIP/media trace is
+  not part of `debug` (at a hundred lines a second it pushes everything else out of the log); a
+  developer build gets it with `RECV_TRACE=1` / `STATION_TRACE=1` in the container's environment.
 
 The camera's way to the viewer is logged at `info` by the media helper:
 
@@ -483,10 +673,30 @@ through the log:
   summary - audio length, peak level, clipping, and dropouts (gaps where the source was slower than
   real time) - with a plain-language warning when the clip is very quiet, clips, or stutters.
 
-Passwords/tokens are redacted.
+**Before you post a log.** The log never has your Urmet login address, a password or a request's
+token. The address is replaced by `<login>` wherever it would stand (the camera account the add-on
+creates for itself has it in its name, and that name is left out whole). Nor does it have an address on
+the internet or a phone's push token: at `debug`, Urmet's replies name the public address they see
+the add-on at and list the phones signed in to your account, each with its own address and the
+token that wakes it, and those are replaced by `<public address>` and `<push token>`. What the log
+does have is what describes your installation: the names of your entrances and cameras, the ids
+of your places and addresses on your own network. The names of the intercom's SIP accounts are what
+it takes to call them, so they are replaced too, by `<channel account>`, `<OUT account>` (a 2Voice
+station's MAC address, however it is written), `<instance account>`, `<camera account>` and, for an
+Ipercom place, `<gateway account>` (where its requests go); a second place's read
+`<channel account 2>`, and so on. Read the log over before you post it.
 
 ## How it works
 
-Pure Node SIP-over-TLS over one persistent connection: REGISTER → `get_gateway_sip_address_req` (dynamic gateway) → `configuration_read/residentDoors` (entrances) → `open_door_req`. Door-open needs no media. The connection is reused for all requests (Flexisip only trusts requests on the registered connection).
+Pure Node SIP-over-TLS over one persistent connection: REGISTER → `get_gateway_sip_address_req`
+(dynamic gateway) → `configuration_read/residentDoors` (entrances) → `open_door_req`. Door-open
+needs no media. The connection is reused for all requests (Flexisip only trusts requests on the
+registered connection).
 
-Video (when enabled) reuses that control plane to place camera calls (`call_device_req`, routed to a single shared dedicated account via the split-account trick - one video call at a time) but hands the actual media to an embedded **liblinphone** receiver - the only stack that makes the panel's relay stream. Like the official app, which plays the panel's picture and sound as two separate streams, the receiver relays them to **go2rtc** as two separate streams with their own timing: the video exactly as the panel sent it, the sound as Opus. Nothing combines or re-encodes them on the way, so a pause in one never holds up the other.
+Video (when enabled) reuses that control plane to place camera calls (`call_device_req`, routed to a
+single shared dedicated account via the split-account trick - one video call at a time) but hands
+the actual media to an embedded **liblinphone** receiver - the only stack that makes the panel's
+relay stream. Like the official app, which plays the panel's picture and sound as two separate
+streams, the receiver relays them to **go2rtc** as two separate streams with their own timing: the
+video exactly as the panel sent it, the sound as Opus. Nothing combines or re-encodes them on the
+way, so a pause in one never holds up the other.

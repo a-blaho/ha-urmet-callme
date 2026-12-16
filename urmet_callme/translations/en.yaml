@@ -13,8 +13,8 @@ configuration:
   video:
     name: Entrance camera video
     description: >-
-      Stream the entrance cameras into Home Assistant (viewed with the WebRTC Camera card). Uses a
-      heavier image and more resources; leave off if you only want door-open and doorbell.
+      Stream the entrance cameras into Home Assistant (viewed with the WebRTC Camera card). Takes more
+      memory and processor time; leave off if you only want door-open and doorbell.
   video_2voice_audio:
     name: 2Voice camera sound
     description: >-
@@ -43,11 +43,14 @@ configuration:
   go2rtc_api_port:
     name: go2rtc API port
     description: >-
-      Port for the embedded go2rtc API / web UI (video only, default 1984). Change it only if you run
+      Port the dashboard card and go2rtc's stream pages use (video only, default 1984): the add-on
+      passes on what they ask for, for its own cameras, and nothing else. Change it only if you run
       your own separate go2rtc add-on that already uses this port.
   go2rtc_rtsp_port:
     name: go2rtc RTSP port
-    description: Port for the embedded go2rtc RTSP server (video only, default 8554).
+    description: >-
+      Port for the embedded go2rtc RTSP server (video only, default 8554). It answers only the Home
+      Assistant host itself (127.0.0.1), not other machines.
   go2rtc_webrtc_port:
     name: go2rtc WebRTC port
     description: Port for the embedded go2rtc WebRTC endpoint (video only, default 8555).

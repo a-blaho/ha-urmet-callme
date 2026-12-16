@@ -48,15 +48,20 @@ family from the cloud and uses the right door-open path - no extra option to set
 ## Features
 
 - **Door / gate unlock** - auto-discovered `button` entities.
+- **Activations** - a staircase light and the other switches your intercom lists, where the official
+  app shows them: a `button` each.
 - **Doorbell `event` entity** - fires on a panel ring (indoor monitor must be set to "remote").
 - **Video (opt-in `video: true`)** - live video + audio via the WebRTC Camera card (talk back with
   the experimental `two_way_audio` option), plus a
   "hang up" button per camera place to end the call from an automation or dashboard.
+- **Announcements** - speak a message (Home Assistant's text-to-speech) or play an audio file out of
+  an entrance panel: a `notify` entity per 2Voice place and, with video on, per Ipercom camera.
 - **2Voice door-open** - auto-enabled on 2Voice systems: door/gate unlock plus a "ready" pre-warm
   button for an instant open; with video on, door/gate work on the live camera call, and a
   "next camera" button switches between entrance panels.
 - **Camera panel** - when video is enabled, a page in the Home Assistant sidebar (via ingress) shows
   the live camera view; blank when video is off (status is in the entities and the add-on log).
+  While the add-on cannot work (not configured, not connected yet, login refused) the page says why.
 
 See the **Documentation** tab (`DOCS.md`) for full setup, every option, the camera card
 configuration, and how it works. Licensed **GPL-3.0-or-later** - see the repository `LICENSE`.

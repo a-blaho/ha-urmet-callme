@@ -25,11 +25,48 @@ export type SipSocketFactory = (host: string, port: number, onConnect: () => voi
 const tlsSocketFactory: SipSocketFactory = (host, port, onConnect) =>
   tls.connect({ host, port, servername: host }, onConnect);
 
-const md5 = (s: string) => createHash("md5").update(s).digest("hex");
+/** How long connect() may take, the TCP connection and the TLS handshake together. A server that
+ *  takes the connection and never answers the handshake (an overloaded registrar, a proxy in the
+ *  way) would otherwise keep it pending for ever, and with it, silently, the start's attempt
+ *  (firstConnect) or the maintenance pass that reconnects, which skips every tick while one runs. */
+export const CONNECT_MS = 20_000;
+
+/** The most of one message that is read: its head (the start line and the headers) and its body.
+ *  Far above anything the server sends (a registrar's 200 lists every phone on the account, a place's
+ *  reply its devices), and a bound all the same. Past it, or with a length that is no number, the
+ *  stream cannot be read any further (what comes next cannot be told from the rest of the message),
+ *  so the connection is dropped and the next maintenance pass makes a new one. */
+export const MAX_HEAD = 1 << 20;
+export const MAX_BODY = 1 << 20;
+/** The calls ringing here that are remembered for their CANCEL's 487; beyond it the oldest is
+ *  forgotten. Anybody can call an account, and a call the server never ends would stay. */
+export const MAX_INVITES = 32;
+/** The compact forms of header names (RFC 3261 7.3.3), read as the full names. A Map: a plain
+ *  object would hand a header called `constructor` its prototype's function. */
+const COMPACT = new Map(
+  Object.entries({
+    i: "call-id", m: "contact", e: "content-encoding", l: "content-length", c: "content-type",
+    f: "from", s: "subject", k: "supported", t: "to", v: "via",
+  }),
+);
+/** The most of a header that callerName and uriUser search. Theirs is far shorter, and a pattern
+ *  that does not match takes time with the square of the text it is tried on. */
+const HEADER_READ = 1024;
+
 const rnd = (n = 12) => randomBytes(24).toString("hex").slice(0, n);
+/** A field of a message that is to be text: anything else is none. */
+const textOf = (v: unknown): string => (typeof v === "string" ? v : "");
+
+/** A host and its port as SIP writes them (RFC 3261, 19.1.1 and 25.1): an IPv6 address in
+ *  brackets, where its own colons would run into the port's. */
+export function hostPort(host: string, port: number): string {
+  const bare = host.replace(/^\[(.*)\]$/, "$1");
+  return `${bare.includes(":") ? `[${bare}]` : bare}:${port}`;
+}
 
 /** Human-readable caller from a SIP From header: `"Name" <uri>` -> `Name (uri)`. */
 export function callerName(from: string): string {
+  from = from.slice(0, HEADER_READ);
   const name = /"?([^"<]*)"?\s*</.exec(from)?.[1]?.trim();
   const uri = /<([^>]+)>/.exec(from)?.[1] || from;
   return name ? `${name} (${uri})` : uri;
@@ -61,7 +98,7 @@ export function subjectCaller(headers: Record<string, string>): {
 /** User part of a SIP header's URI: `"Panel" <sip:abc@host>` -> `abc`. On a panel's INVITE this is
  *  the calling station's account - the 2Voice door-open target. */
 export function uriUser(header: string): string {
-  return /sip:([^@>;]+)@/i.exec(header)?.[1] || "";
+  return /sip:([^@>;]+)@/i.exec(header.slice(0, HEADER_READ))?.[1] || "";
 }
 
 /** Via + Record-Route lines verbatim, in original order - a response MUST echo every
@@ -79,6 +116,18 @@ function copyRoutingHeaders(rawHead: string): string[] {
   return out;
 }
 
+/** Every value of one header, top to bottom. `parseHeaders` keeps one value per name, which is right
+ *  for what a message carries once. A challenge can come several times, once per algorithm the server
+ *  offers, and which of them is answered must not depend on which line happened to be the last. */
+export function headerValues(rawHead: string, name: string): string[] {
+  const out: string[] = [];
+  for (const line of rawHead.split("\r\n").slice(1)) {
+    const i = line.indexOf(":");
+    if (i > 0 && line.slice(0, i).trim().toLowerCase() === name) out.push(line.slice(i + 1).trim());
+  }
+  return out;
+}
+
 function parseAuth(value: string): Record<string, string> {
   const out: Record<string, string> = {};
   const re = /(\w+)=("([^"]*)"|[^,]+)/g;
@@ -88,35 +137,58 @@ function parseAuth(value: string): Record<string, string> {
   return out;
 }
 
-function digest(
+/** The digest algorithms this client computes, by the name a challenge gives them. */
+const DIGEST_HASH: Record<string, string> = { MD5: "md5", "SHA-256": "sha256" };
+
+/** What a challenge asks for, as far as it decides whether this client can answer it. */
+function challengeTerms(value: string): { fields: Record<string, string>; algorithm: string; qop?: string } | undefined {
+  if (!/^digest\s/i.test(value)) return undefined;
+  const fields = parseAuth(value);
+  const algorithm = (fields.algorithm || "MD5").toUpperCase(); // none named means MD5 (RFC 2617)
+  // `qop` lists what the server takes; "auth" is the one computed here.
+  const offered = fields.qop?.split(",").map((q) => q.trim().toLowerCase());
+  if (!fields.nonce || !DIGEST_HASH[algorithm] || (offered && !offered.includes("auth"))) return undefined;
+  return { fields, algorithm, qop: offered ? "auth" : undefined };
+}
+
+/** The answer to a 401/407: the credentials header's value, or undefined when none of the challenges
+ *  can be answered. Of several the topmost one this client has the algorithm for is taken (RFC 8760
+ *  4.1: a server lists them in its order of preference), and the answer is computed with the
+ *  algorithm it names. */
+export function answerChallenge(
+  challenges: string[],
   user: string,
   pass: string,
-  realm: string,
-  nonce: string,
+  ownRealm: string,
   method: string,
   uri: string,
-  qop?: string,
-  opaque?: string,
-  algorithm = "MD5",
-): string {
-  const nc = "00000001";
-  const cnonce = rnd(16);
-  const ha1 = md5(`${user}:${realm}:${pass}`);
-  const ha2 = md5(`${method}:${uri}`);
-  const resp = qop
-    ? md5(`${ha1}:${nonce}:${nc}:${cnonce}:${qop}:${ha2}`)
-    : md5(`${ha1}:${nonce}:${ha2}`);
-  const parts = [
-    `username="${user}"`,
-    `realm="${realm}"`,
-    `nonce="${nonce}"`,
-    `uri="${uri}"`,
-    `response="${resp}"`,
-    `algorithm=${algorithm}`,
-  ];
-  if (qop) parts.push(`qop=${qop}`, `nc=${nc}`, `cnonce="${cnonce}"`);
-  if (opaque) parts.push(`opaque="${opaque}"`);
-  return "Digest " + parts.join(", ");
+): string | undefined {
+  for (const value of challenges) {
+    const terms = challengeTerms(value);
+    if (!terms) continue;
+    const { fields, algorithm, qop } = terms;
+    const hash = (s: string) => createHash(DIGEST_HASH[algorithm]).update(s).digest("hex");
+    const realm = fields.realm || ownRealm;
+    const nc = "00000001";
+    const cnonce = rnd(16);
+    const ha1 = hash(`${user}:${realm}:${pass}`);
+    const ha2 = hash(`${method}:${uri}`);
+    const resp = qop
+      ? hash(`${ha1}:${fields.nonce}:${nc}:${cnonce}:${qop}:${ha2}`)
+      : hash(`${ha1}:${fields.nonce}:${ha2}`);
+    const parts = [
+      `username="${user}"`,
+      `realm="${realm}"`,
+      `nonce="${fields.nonce}"`,
+      `uri="${uri}"`,
+      `response="${resp}"`,
+      `algorithm=${algorithm}`,
+    ];
+    if (qop) parts.push(`qop=${qop}`, `nc=${nc}`, `cnonce="${cnonce}"`);
+    if (fields.opaque) parts.push(`opaque="${fields.opaque}"`);
+    return "Digest " + parts.join(", ");
+  }
+  return undefined;
 }
 
 interface SipResponse {
@@ -186,21 +258,25 @@ export class SipClient {
     private realm: string,
     private transport = "tls",
     private socketFactory: SipSocketFactory = tlsSocketFactory,
+    private connectMs = CONNECT_MS,
   ) {}
 
   connect(): Promise<void> {
     return new Promise((resolve, reject) => {
       let settled = false;
+      let deadline: NodeJS.Timeout | undefined;
       this.closing = false;
-      this.socket = this.socketFactory(this.server, this.port, () => {
+      const socket = this.socketFactory(this.server, this.port, () => {
+        clearTimeout(deadline);
         this.localIp = this.socket.localAddress || "0.0.0.0";
         this.localPort = this.socket.localPort || 0;
         log.info(
-          `TLS connected ${this.localIp}:${this.localPort} -> ${this.server}:${this.port}`,
+          `TLS connected ${hostPort(this.localIp, this.localPort)} -> ${this.server}:${this.port}`,
         );
         settled = true;
         resolve();
       });
+      this.socket = socket;
       this.socket.on("data", (d) => {
         // The socket has no encoding set, so `d` is always a Buffer at runtime; newer @types/node
         // type the event as Buffer | string, hence the guard.
@@ -211,6 +287,7 @@ export class SipClient {
       this.socket.on("error", (e) => {
         if (!settled) {
           settled = true;
+          clearTimeout(deadline);
           reject(e);
           return;
         }
@@ -223,6 +300,14 @@ export class SipClient {
           log.warn("socket closed unexpectedly (reconnect on next keepalive)");
       });
       this.socket.setTimeout(0);
+      if (!settled)
+        deadline = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          this.closing = true; // ended here, not "closed unexpectedly"
+          socket.destroy();
+          reject(new Error(`no TLS connection to ${this.server}:${this.port} within ${this.connectMs / 1000} s`));
+        }, this.connectMs);
     });
   }
 
@@ -253,7 +338,7 @@ export class SipClient {
   private contact() {
     const ip = this.publicIp || this.localIp;
     const port = this.publicPort || this.localPort;
-    return `<sip:${this.username}@${ip}:${port};transport=${this.transport}>`;
+    return `<sip:${this.username}@${hostPort(ip, port)};transport=${this.transport}>`;
   }
   /** Stable per-account instance UUID (RFC 5626). */
   private instance(): string {
@@ -262,7 +347,7 @@ export class SipClient {
     return this.instanceId;
   }
   private via(branch: string) {
-    return `SIP/2.0/${this.transport.toUpperCase()} ${this.localIp}:${this.localPort};branch=${branch};rport`;
+    return `SIP/2.0/${this.transport.toUpperCase()} ${hostPort(this.localIp, this.localPort)};branch=${branch};rport`;
   }
 
   private build(
@@ -338,23 +423,17 @@ export class SipClient {
     );
     let res = await this.sendAndWait(msg, branch, timeoutMs);
     if (res && (res.status === 401 || res.status === 407)) {
-      const hv =
-        res.headers["www-authenticate"] ||
-        res.headers["proxy-authenticate"] ||
-        "";
-      const a = parseAuth(hv);
       const which = res.status === 407 ? "proxy" : "www";
-      const value = digest(
-        this.username,
-        this.password,
-        a.realm || this.realm,
-        a.nonce,
-        method,
-        reqUri,
-        a.qop,
-        a.opaque,
-        a.algorithm || "MD5",
-      );
+      const raw = res.headers["_raw"] || "";
+      const own = headerValues(raw, which === "proxy" ? "proxy-authenticate" : "www-authenticate");
+      const challenges = own.length ? own : headerValues(raw, which === "proxy" ? "www-authenticate" : "proxy-authenticate");
+      const value = answerChallenge(challenges, this.username, this.password, this.realm, method, reqUri);
+      if (!value) {
+        // Not repeated without credentials: that would only be challenged again.
+        const asked = challenges.map((c) => /algorithm=([^,\s]+)/i.exec(c)?.[1] ?? c.split(/\s/)[0]).join(", ");
+        log.warn(`${method}: the server asks for a login this client cannot give (${asked || "no challenge sent"})`);
+        return res;
+      }
       const r2 = this.build(
         method,
         reqUri,
@@ -381,11 +460,18 @@ export class SipClient {
       )
         this.recvBuf = this.recvBuf.subarray(2); // drop keepalive CRLFs
       const idx = this.recvBuf.indexOf("\r\n\r\n");
+      // Without its blank line in the first MAX_HEAD + 4 bytes, the head is longer than MAX_HEAD.
+      if (idx < 0 ? this.recvBuf.length >= MAX_HEAD + 4 : idx > MAX_HEAD)
+        return this.unreadable(`a head of more than ${MAX_HEAD >> 10} KiB`);
       if (idx < 0) return;
       const head = this.recvBuf.subarray(0, idx).toString("utf-8");
       const headers = this.parseHeaders(head);
-      const clen = parseInt(headers["content-length"] || "0", 10) || 0;
-      const total = idx + 4 + clen;
+      // Only digits: parseInt read "-5" as a length that went backwards (the same message read again
+      // and again, the add-on stuck) and "12abc" as 12. None is no body, as before.
+      const length = headers["content-length"] ?? "0";
+      if (!/^\d{1,7}$/.test(length) || Number(length) > MAX_BODY)
+        return this.unreadable(`Content-Length ${JSON.stringify(length.slice(0, 20))}`);
+      const total = idx + 4 + Number(length);
       if (this.recvBuf.length < total) return;
       const body = this.recvBuf.subarray(idx + 4, total).toString("utf-8");
       this.recvBuf = this.recvBuf.subarray(total);
@@ -393,14 +479,30 @@ export class SipClient {
     }
   }
 
+  /** What the server sent cannot be read as SIP: the connection is dropped, and nothing more of it
+   *  is read. alive() reads false from now on, so the next maintenance pass makes a new one. */
+  private unreadable(why: string): void {
+    log.warn(`the SIP server sent what cannot be read as SIP (${why}): connection dropped, a new one at the next pass`);
+    this.recvBuf = Buffer.alloc(0);
+    this.closing = true; // ended here, and said so: not "closed unexpectedly"
+    this.socket.destroy();
+  }
+
+  /** One value per header, by its full name in lower case, plus the start line and the head as it
+   *  came (`_start`, `_raw`). Those two are set last: the server passes on headers it does not know,
+   *  and a sender's `_start:` would otherwise have made a MESSAGE read as an INVITE, its `_raw:` the
+   *  Vias its answer is routed back by. */
   private parseHeaders(head: string): Record<string, string> {
     const lines = head.split("\r\n");
-    const h: Record<string, string> = { _start: lines[0] || "", _raw: head };
+    const h: Record<string, string> = {};
     for (const line of lines.slice(1)) {
       const i = line.indexOf(":");
-      if (i > 0)
-        h[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
+      if (i <= 0) continue;
+      const name = line.slice(0, i).trim().toLowerCase();
+      h[COMPACT.get(name) ?? name] = line.slice(i + 1).trim();
     }
+    h._start = lines[0] || "";
+    h._raw = head;
     return h;
   }
 
@@ -438,6 +540,7 @@ export class SipClient {
       const toTag = rnd(10);
       this.respondTo(headers, 180, "Ringing", toTag); // ring, but never answer (no media stack)
       this.invites.set(callId, { headers, toTag });
+      if (this.invites.size > MAX_INVITES) this.invites.delete(this.invites.keys().next().value!);
       if (this.onInvite) {
         // Expected inbound ring on a doorbell listener; the handler logs + routes it.
         try {
@@ -499,20 +602,25 @@ export class SipClient {
 
   private onInboundMessage(headers: Record<string, string>, body: string) {
     log.debug(`<<< inbound MESSAGE: ${body.slice(0, 160)}`);
-    let obj: any;
+    let obj: unknown;
     try {
       obj = JSON.parse(body);
     } catch {
       return;
     }
+    // Only an object is a message of the protocol. Anybody can send an account a MESSAGE, and this
+    // runs in the socket's data handler, where a throw ends the add-on: a body of `null` did, on
+    // reading its type, and so did an introduction whose MAC was not text.
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
+    const msg = obj as Record<string, unknown>;
     // introduction_resp is unsolicited (a device announcing itself on the shared account), so route
     // it by type via the hook rather than by id-correlation. Other replies correlate by body id.
-    if (obj.type === "introduction_resp" && this.onIntroduction) {
-      this.onIntroduction({ mac: obj.mac || "", name: obj.name || "" });
+    if (msg.type === "introduction_resp" && this.onIntroduction) {
+      this.onIntroduction({ mac: textOf(msg.mac), name: textOf(msg.name) });
       return;
     }
-    const cb = this.pendingMsg.get(obj.id);
-    if (cb) cb(obj);
+    const cb = typeof msg.id === "number" ? this.pendingMsg.get(msg.id) : undefined;
+    if (cb) cb(msg);
   }
 
   // ---- public ----
@@ -584,6 +692,37 @@ export class SipClient {
     return this.otherBindings;
   }
 
+  /** Send a CallMe MESSAGE (JSON body). Resolves when the message was delivered (a 2xx) or was not,
+   *  with its reply still to come: `reply` resolves with the reply's body, matched by the body's id,
+   *  or with null when the message was not delivered or no reply came within `timeoutMs` of the
+   *  delivery. The app counts the same way: its reply timer starts over when the message is
+   *  delivered (IdMatchingMessageSipClient.send). `timeoutMs` 0 waits for no reply. */
+  async sendRequest(
+    toUri: string,
+    bodyObj: any,
+    timeoutMs = 15000,
+  ): Promise<{ status: number; reply: Promise<any> }> {
+    const id = bodyObj.id as number;
+    let settle!: (o: any) => void;
+    const reply = new Promise<any>((resolve) => (settle = resolve));
+    const done = (o: any) => {
+      if (this.pendingMsg.get(id) === done) this.pendingMsg.delete(id);
+      settle(o);
+    };
+    this.pendingMsg.set(id, done); // before it goes out: a reply can overtake the message's own 2xx
+
+    const payload = JSON.stringify(bodyObj);
+    const extra = [`Contact: ${this.contact()}`, "Content-Type: text/plain"];
+    const res = await this.request("MESSAGE", toUri, toUri, extra, payload);
+    const status = res?.status ?? 0;
+    if (status < 200 || status >= 300 || timeoutMs <= 0) done(null);
+    else {
+      const timer = setTimeout(() => done(null), timeoutMs);
+      void reply.then(() => clearTimeout(timer));
+    }
+    return { status, reply };
+  }
+
   /** Send a CallMe MESSAGE (JSON body); optionally await the reply correlated by body.id. */
   async sendCallme(
     toUri: string,
@@ -591,25 +730,16 @@ export class SipClient {
     waitReply = true,
     timeoutMs = 15000,
   ): Promise<{ status: number; reply: any }> {
-    const id = bodyObj.id as number;
-    let replyResolve: ((o: any) => void) | undefined;
-    const replyPromise = new Promise<any>((resolve) => {
-      replyResolve = resolve;
-      this.pendingMsg.set(id, (o) => resolve(o));
-    });
-    const replyTimer = setTimeout(() => replyResolve?.(null), timeoutMs);
+    const { status, reply } = await this.sendRequest(toUri, bodyObj, waitReply ? timeoutMs : 0);
+    return { status, reply: await reply };
+  }
 
-    const payload = JSON.stringify(bodyObj);
-    const extra = [`Contact: ${this.contact()}`, "Content-Type: text/plain"];
-    const res = await this.request("MESSAGE", toUri, toUri, extra, payload);
-    const status = res?.status ?? 0;
-
-    let reply: any = null;
-    if (waitReply && status >= 200 && status < 300) {
-      reply = await replyPromise;
-    }
-    clearTimeout(replyTimer);
-    this.pendingMsg.delete(id);
-    return { status, reply };
+  /** A reply that reached another of the add-on's accounts: matched like one that arrived here. A
+   *  gateway sends its reply to the request's `response_uri`, and a camera request names the camera
+   *  account there (ipercom.ts deviceCall), which the media helper holds: it hands the text on as
+   *  it came. The app has one receiver for the messages of all its accounts
+   *  (LinphoneMessageReceiverSipClient) in front of the same matching by id. */
+  acceptReply(body: string): void {
+    this.onInboundMessage({}, body);
   }
 }

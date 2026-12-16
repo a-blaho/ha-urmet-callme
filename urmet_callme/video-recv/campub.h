@@ -105,8 +105,9 @@
 /* ---- pure parts -------------------------------------------------------------------------------- */
 
 /* The target must be go2rtc on THIS machine: rtsp://127.0.0.1:<port>/<path>. The address comes from
- * go2rtc through stream.sh and the control plane, and go2rtc's API is open on the LAN, so it is
- * checked at every step; here it keeps the camera from ever being sent to another host. */
+ * go2rtc through stream.sh and the control plane. Nobody outside the add-on can give go2rtc a stream
+ * today (src/go2rtcGate.ts), but it is still checked at every step, whatever a later change lets
+ * through; here it keeps the camera from ever being sent to another host. */
 static int campub_parse_url(const char *url, int *port, char *path, size_t pathsz) {
   static const char prefix[] = "rtsp://127.0.0.1:";
   if (!url || strncmp(url, prefix, sizeof prefix - 1) != 0) return 0;
@@ -424,8 +425,8 @@ static int campub_open(const char *url, const char **why) {
     *why = "no socket";
     return -1;
   }
-  /* Not for our children: the helpers background a curl now and then, and a copy of this socket in
-   * it would keep the connection open after we closed it. */
+  /* Not for a child process, should a helper start one (recv did, until 1.6.1): a copy of this
+   * socket in it would keep the connection open after we closed it. */
   fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) | FD_CLOEXEC);
   int one = 1;
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one); /* live media: never wait to fill a segment */

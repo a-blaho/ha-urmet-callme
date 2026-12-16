@@ -27,10 +27,11 @@ CAM="${1:?camera index}"
 CALL_PORT="${2:?control port}"
 MIC="${3:?microphone fifo}"
 
-# SECURITY: as in stream.sh, go2rtc's LAN API lets a client add an exec stream and choose these
-# arguments (exec.allow_paths pins only argv[0]). Accept nothing but the shape the add-on generates: a
-# camera index, a port, and an EXISTING microphone FIFO of the add-on's naming (src/go2rtc.ts micFifo)
-# - never a path that would make cat create or overwrite a file.
+# SECURITY: as in stream.sh, these arguments come from the config the control plane writes, and nobody
+# outside the add-on can add a stream (src/go2rtcGate.ts). Should that ever change, whoever could would
+# choose these arguments (exec.allow_paths pins only argv[0]), so accept nothing but the shape the
+# add-on generates: a camera index, a port, and an EXISTING microphone FIFO of the add-on's naming
+# (src/go2rtc.ts micFifo) - never a path that would make cat create or overwrite a file.
 refuse() {
   echo "urmet: talk: refusing $1" >&2
   sleep 5 # see NEVER EXIT QUICKLY

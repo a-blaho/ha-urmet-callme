@@ -19,17 +19,29 @@ export interface DoorbellRing {
   callerType?: string;
 }
 
+/** What a listener needs of its SIP client (sipClient.ts SipClient). */
+export type DoorbellSip = Pick<
+  SipClient,
+  "onInvite" | "connect" | "register" | "close" | "alive" | "keepalive" | "dueForReregister"
+>;
+
 export class DoorbellListeners {
   // user/pw: the credentials the client was built with, to notice a change on a live connection.
-  private clients: { sip: SipClient; place: Place; user: string; pw: string }[] = [];
+  private clients: { sip: DoorbellSip; place: Place; user: string; pw: string }[] = [];
   private onRing: (r: DoorbellRing) => void = () => {};
 
-  constructor(private realm: string) {}
+  /** `newClient`: a SIP client for an account, not yet connected. The session hands in the one it
+   *  makes its own with; a test, a stand-in. */
+  constructor(
+    private realm: string,
+    private newClient: (realm: string, username: string, password: string) => DoorbellSip = (realm, username, password) =>
+      new SipClient(realm, 5061, username, password, realm, "tls"),
+  ) {}
 
   /** A client for the place's channel account as it is NOW (Place.update refreshes the credentials on
    *  a reconnect, so a client is never reused across a reconnect). */
-  private makeClient(place: Place): SipClient {
-    const sip = new SipClient(this.realm, 5061, place.incomingUser, place.incomingPw, this.realm, "tls");
+  private makeClient(place: Place): DoorbellSip {
+    const sip = this.newClient(this.realm, place.incomingUser, place.incomingPw);
     sip.onInvite = ({ headers, callId }) => {
       const from = headers["from"] || "";
       const caller = callerName(from);

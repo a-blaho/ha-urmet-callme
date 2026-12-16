@@ -6,13 +6,19 @@
 // human name (the app's discovery); the REGISTER census shows a non-phone binding whose RFC 5626
 // instance UUID node is the MAC; a doorbell ring on the instance account carries the station in its
 // From. The result is persisted (station.ts) so a restart needs no device online.
+//
+// An introduction is taken whenever it comes, asked for or not, as the legacy app takes it
+// (UCFMessageManager): its MAC names the station. The app learns no station from a ring; here a ring
+// names one only while none is known, and only a caller whose account is a MAC, as a device's is.
+// The census leaves out the add-on's own station helper, which registers this account too.
 import { InstanceAccount, PlaceData } from "./cloud.js";
 import { DoorbellRing } from "./doorbell.js";
-import { logger } from "./logger.js";
+import { keepAccountOutOfLogs, logger } from "./logger.js";
 import { macHeaderOf, Place } from "./place.js";
 import { buildBody } from "./query.js";
 import { callerName, SipClient, subjectCaller, uriUser } from "./sipClient.js";
-import { loadStation, saveStation } from "./station.js";
+import { stationStore, type StationStore } from "./station.js";
+import { stationHelperUuid } from "./util.js";
 
 const log = logger("station");
 
@@ -27,6 +33,9 @@ export function macUserOfInstance(instanceId: string): string {
   return node ? node.toUpperCase().replace(/(..)(?=.)/g, "$1_") : "";
 }
 
+/** What the discovery needs of the instance account's SIP client (sipClient.ts SipClient). */
+export type StationSip = Pick<SipClient, "onIntroduction" | "onInvite" | "sendCallme" | "bindings">;
+
 export class StationDiscovery {
   /** The synthesized place, once built. */
   place?: Place;
@@ -36,7 +45,12 @@ export class StationDiscovery {
   private onRing?: (r: DoorbellRing) => void;
   private introResolve?: () => void; // resolves the in-flight introduce() wait on the first response
 
-  constructor(private instance: () => InstanceAccount) {}
+  /** `store`: where a learned station is kept for the next start (station.ts). */
+  constructor(
+    private instance: () => InstanceAccount,
+    private store: StationStore = stationStore(),
+    private introduceWaitMs = INTRODUCE_WAIT_MS,
+  ) {}
 
   /** A place standing in for a device the cloud didn't list, driven by the instance SIP account.
    *  Channel 1 is unused (2Voice never builds a cloud request body). The station is restored from
@@ -59,9 +73,10 @@ export class StationDiscovery {
     const p = new Place(d, realm);
     p.familyOverride = "twovoice";
     p.synthesized = true;
-    const saved = loadStation(p.id);
+    const saved = this.store.load(p.id);
     if (saved) {
       p.outgoingUser = saved;
+      keepAccountOutOfLogs(saved, "<OUT account>");
       log.info(`restored learned station ${saved} for place ${p.id}`);
     }
     this.place = p;
@@ -71,14 +86,16 @@ export class StationDiscovery {
   /** Hook the instance account's SipClient: route `introduction_resp` MESSAGEs and (once
    *  listenRing() was called) inbound INVITEs to the synthesized place. Re-applied after every
    *  reconnect, which replaces the client. */
-  attach(sip: SipClient): void {
+  attach(sip: StationSip): void {
     const place = this.place;
     if (!place) return;
     sip.onIntroduction = ({ mac, name }) => {
-      log.info(`introduction_resp: mac=${mac || "(none)"} name=${name || "(none)"} (place ${place.id})`);
       // The station (OUTGOING) account is the MAC written with underscores, same value the door/video
-      // paths key the `mac` header on.
-      if (mac) this.setStation(place, mac.replace(/:/g, "_"), "introduction");
+      // paths key the `mac` header on. It stays out of the log from this line on, as the station's.
+      const user = mac ? mac.replace(/:/g, "_") : "";
+      if (user) keepAccountOutOfLogs(user, "<OUT account>");
+      log.info(`introduction_resp: mac=${mac || "(none)"} name=${name || "(none)"} (place ${place.id})`);
+      if (user) this.setStation(place, user, "introduction");
       if (name && name !== place.name) {
         log.info(`place ${place.id} name: "${place.name}" -> "${name}"`);
         place.name = name;
@@ -94,7 +111,10 @@ export class StationDiscovery {
         log.info(
           `DOORBELL RING on the instance account (place ${place.id}): ${caller}${subj.id ? ` [${subj.type ?? "?"} ${subj.id}]` : ""} (call ${callId})`,
         );
-        this.setStation(place, uriUser(from), "ring");
+        // The app learns no station from a ring: here one names the station only while none is
+        // known, and only a caller whose account is a MAC, as a device's is. It never replaces one.
+        const user = uriUser(from);
+        if (!place.outgoingUser && macHeaderOf(user)) this.setStation(place, user, "ring");
         try {
           onRing({ placeId: place.id, from, caller, callerId: subj.id, callerType: subj.type });
         } catch (e) {
@@ -107,7 +127,7 @@ export class StationDiscovery {
    *  instance account, which the main client already registers: registering it a second time on its
    *  own connection would REPLACE that binding rather than add one (the +sip.instance id is derived
    *  from the username), so the existing client is tapped instead (attach). */
-  listenRing(sip: SipClient, onRing: (r: DoorbellRing) => void): void {
+  listenRing(sip: StationSip, onRing: (r: DoorbellRing) => void): void {
     this.onRing = onRing;
     this.attach(sip);
     if (this.place)
@@ -116,8 +136,9 @@ export class StationDiscovery {
 
   /** Primary discovery: send an introduction_req to our OWN account (the registrar forks it to the
    *  devices) and wait briefly for one to answer with its MAC + name. Best-effort: on timeout the
-   *  census is tried (applyStationFromBindings), and a later answer or ring still teaches it. */
-  async introduce(sip: SipClient, responseUri: string): Promise<void> {
+   *  census is tried (applyStationFromBindings), and a later answer still teaches it (so can a ring
+   *  while no station is known). */
+  async introduce(sip: StationSip, responseUri: string): Promise<void> {
     const place = this.place;
     if (!place) return;
     const answered = new Promise<void>((resolve) => (this.introResolve = resolve));
@@ -133,14 +154,16 @@ export class StationDiscovery {
     } catch (e) {
       log.debug(`introduction_req send failed: ${(e as Error).message}`);
     }
-    await Promise.race([answered, new Promise<void>((r) => setTimeout(r, INTRODUCE_WAIT_MS))]);
+    await Promise.race([answered, new Promise<void>((r) => setTimeout(r, this.introduceWaitMs))]);
     this.introResolve = undefined;
     if (!place.outgoingUser) this.applyStationFromBindings(sip);
   }
 
   /** Device SIP names from the registrar's Contact census. Phones carry push parameters; the
-   *  call-forwarding device does not, and its instance UUID node is its MAC / account name. */
-  private deviceCandidates(sip: SipClient): string[] {
+   *  call-forwarding device does not, and its instance UUID node is its MAC / account name. The
+   *  place's station helper registers this account too, without push, and its instance id's node
+   *  reads like a MAC: it is the add-on's own, and no device. */
+  private deviceCandidates(sip: StationSip, place: Place): string[] {
     const bindings = sip.bindings();
     // DIAGNOSTIC (58A support): dump the census so a tester's debug log shows whether the device even
     // appears, and what account name we derive from it. If the device is registered but this prints
@@ -149,12 +172,14 @@ export class StationDiscovery {
     log.debug(`REGISTER census: ${bindings.length} other binding(s) on this account`);
     const users = new Set<string>();
     const me = this.instance().username;
+    const helper = stationHelperUuid(place.incomingUser, place.id).toLowerCase();
     for (const b of bindings) {
       const user = macUserOfInstance(b.instanceId);
+      const ours = b.instanceId.toLowerCase() === helper;
       log.debug(
-        `  binding: push=${b.push} instance=${b.instanceId ? "yes" : "no"} -> ${b.push ? "(phone, skipped)" : user || "(no mac node)"}`,
+        `  binding: push=${b.push} instance=${b.instanceId ? "yes" : "no"} -> ${b.push ? "(phone, skipped)" : ours ? "(the add-on's station helper, skipped)" : user || "(no mac node)"}`,
       );
-      if (b.push) continue;
+      if (b.push || ours) continue;
       if (user && user !== me) users.add(user);
     }
     return [...users];
@@ -162,10 +187,10 @@ export class StationDiscovery {
 
   /** Set the station from the current SIP bindings. No-op when none are present (device offline);
    *  a later doorbell ring can still teach it via setStation. */
-  private applyStationFromBindings(sip: SipClient): void {
+  private applyStationFromBindings(sip: StationSip): void {
     const place = this.place;
     if (!place) return;
-    const users = this.deviceCandidates(sip);
+    const users = this.deviceCandidates(sip, place);
     if (!users.length) {
       log.warn("no call-forwarding device in this account's SIP bindings; door-open waits until it registers");
       return;
@@ -175,16 +200,16 @@ export class StationDiscovery {
   }
 
   /** Record the station SIP user and persist it. `source` (introduction/census/ring) is logged so a
-   *  tester's log shows WHERE a station came from and whether a later ring changes it. The
-   *  `mac-shaped` flag matters because the 2Voice helper sends the `mac` header only for a MAC-shaped
-   *  account (58A) and `auto_insertion` otherwise -- if a ring overwrites a MAC-shaped station with a
-   *  differently-shaped one, the header choice flips. */
+   *  tester's log shows WHERE a station came from. The `mac-shaped` flag matters because the 2Voice
+   *  helper sends the `mac` header only for a MAC-shaped account (58A) and `auto_insertion`
+   *  otherwise. Who may call this, and when, is the callers' rule (the header of this file). */
   private setStation(place: Place, user: string, source: string): void {
     if (!user || user === this.instance().username) return;
     if (place.outgoingUser === user) return;
     const previous = place.outgoingUser;
     place.outgoingUser = user;
-    saveStation(place.id, user);
+    keepAccountOutOfLogs(user, "<OUT account>");
+    this.store.save(place.id, user);
     const macShaped = macHeaderOf(user) !== "";
     log.info(
       `station ${user} (mac-shaped=${macShaped}) for place ${place.id} from ${source}` +

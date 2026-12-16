@@ -1,12 +1,19 @@
 // Urmet cloud HTTP: login (cookie session), fetch+decrypt SIP account, get_my_devices.
+// A login can fail in two ways that must not be mixed up. The cloud can refuse it (LoginRefusedError:
+// wrong credentials, an account that is not active or is being deleted), which only the user can
+// change; or it cannot be reached, or answers with a server error, which may pass by itself.
 import { randomUUID } from "node:crypto";
-import { logger } from "./logger.js";
+import { keepAccountOutOfLogs, logger } from "./logger.js";
 import { decrypt } from "./urmetCrypto.js";
 
 const log = logger("cloud");
 
 const BASE = "https://www.cloud.urmet.com";
 const LOGIN = "/tool/index.php";
+const LOGIN_REFUSAL = "/tool/webapi/public/index.php/check_gdpr_27287";
+// The app's HTTP client gives a request 20 s (OkHTTPClient.java:58). Without a limit of our own a
+// cloud that accepts the connection and then says nothing holds a request for minutes.
+const REQUEST_TIMEOUT_MS = 20000;
 const SIPDATA = "/tool/multiapi/private/userdata/callme-sdk/sipdata";
 const GMD = "/tool/callmeapi/private/get_my_devices";
 
@@ -68,19 +75,62 @@ function redactShape(v: unknown, key = ""): unknown {
   return `<${typeof v}>`;
 }
 
+/** Why the cloud does not let an account in. The app asks it after a login that failed and shows its
+ *  user one of these three (Authenticator.java:38); so do we. */
+export type LoginRefusal = "invalid_credentials" | "account_not_enabled" | "account_pending_deletion";
+
+// The cloud's `exit_code` for each of them.
+const REFUSAL_BY_CODE = new Map<string, LoginRefusal>([
+  ["1", "account_not_enabled"],
+  ["2", "account_pending_deletion"],
+  ["3", "invalid_credentials"],
+]);
+
+const REFUSAL_TEXT: Record<LoginRefusal, string> = {
+  invalid_credentials: "wrong email or password",
+  account_not_enabled: "the account is not active",
+  account_pending_deletion: "the account is being deleted",
+};
+
+/** The cloud answered the login and said no, and said why. Trying again changes nothing, and a
+ *  password that is wrong should not be sent over and over: this is for the user to put right. Any
+ *  other way a login fails is an ordinary Error. */
+export class LoginRefusedError extends Error {
+  constructor(readonly reason: LoginRefusal) {
+    super(`the Urmet cloud refuses the login: ${REFUSAL_TEXT[reason]}`);
+    this.name = "LoginRefusedError";
+  }
+}
+
+/** What a fetch that got no response failed on. Node says only "fetch failed" and keeps the reason
+ *  (no name resolution, connection refused, timed out) in the error's cause. */
+function unreachableWhy(e: unknown): string {
+  const err = e as { name?: string; message?: string; cause?: { code?: string; message?: string } };
+  if (err?.name === "TimeoutError") return `no answer within ${REQUEST_TIMEOUT_MS / 1000} s`;
+  return err?.cause?.message || err?.cause?.code || err?.message || String(e);
+}
+
 export class Cloud {
   private cookie = "";
 
-  private async req(path: string, init: RequestInit = {}): Promise<Response> {
+  /** One request to the cloud. `shown` is the request as the log may have it: the path, except for
+   *  the one request whose path carries a password (`createUniqueSipAccount`). */
+  private async req(path: string, init: RequestInit = {}, shown = path): Promise<Response> {
     const headers = new Headers(init.headers);
     headers.set("User-Agent", "UrmetCallForwarding-Android");
     if (this.cookie) headers.set("Cookie", this.cookie);
-    const res = await fetch(BASE + path, {
-      ...init,
-      headers,
-      redirect: "manual",
-    });
-    log.debug(`${init.method || "GET"} ${path} -> ${res.status}`);
+    let res: Response;
+    try {
+      res = await fetch(BASE + path, {
+        ...init,
+        headers,
+        redirect: "manual",
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+    } catch (e) {
+      throw new Error(`cannot reach the Urmet cloud (${unreachableWhy(e)})`);
+    }
+    log.debug(`${init.method || "GET"} ${shown} -> ${res.status}`);
     const setCookie = (res.headers as any).getSetCookie?.() as
       | string[]
       | undefined;
@@ -91,7 +141,9 @@ export class Cloud {
     return res;
   }
 
-  async login(email: string, password: string): Promise<void> {
+  /** Resolves with the status the login passed with: 200, or 302 when the cloud redirected it and
+   *  named no reason for a refusal. */
+  async login(email: string, password: string): Promise<number> {
     const body = new URLSearchParams({
       httpd_username: email.trim(),
       httpd_password: password.trim(), // both fields are trimmed before submit
@@ -101,10 +153,42 @@ export class Cloud {
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body,
     });
-    if (res.status !== 200 && res.status !== 302) {
-      throw new Error(`login HTTP ${res.status}`);
+    // What the cloud answers, as measured: 200 to a login it lets in (every login in five weeks of
+    // a real account's log), a redirect to one it refuses (302, for an account that does not exist,
+    // 2026-12-09). The app takes 200 alone for a login that worked and at anything else asks the
+    // cloud why (Authenticator.java:83, :89); so do we. Only the cloud's reason makes a refusal. A
+    // server error is none, whatever the cloud would say while it is failing, so it is not asked
+    // then (a correct login got HTTP 500 on 2026-11-05).
+    if (res.status !== 200) {
+      if (res.status < 500) {
+        const reason = await this.loginRefusal(email, password);
+        if (reason) throw new LoginRefusedError(reason);
+      }
+      // A redirect the cloud gives no reason for is left to the next request to judge, as it always
+      // was here (loginAndSipAccount); any other status is a failed login, of the kind that may pass.
+      if (res.status !== 302) throw new Error(`login HTTP ${res.status}`);
     }
     if (!this.cookie) throw new Error("login returned no session cookie");
+    return res.status;
+  }
+
+  /** Ask the cloud why it refuses a login, as the app does after one that failed
+   *  (Authenticator.java:106): the same two values under other names, answered with an `exit_code`.
+   *  Undefined when it names none of the reasons the app knows, or does not answer: the failure then
+   *  stays what it was, an error that may pass. */
+  private async loginRefusal(email: string, password: string): Promise<LoginRefusal | undefined> {
+    try {
+      const res = await this.req(LOGIN_REFUSAL, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ uname: email.trim(), upsw: password.trim() }),
+      });
+      const answer = JSON.parse(await res.text()) as { exit_code?: unknown } | null;
+      return REFUSAL_BY_CODE.get(String(answer?.exit_code));
+    } catch (e) {
+      log.debug(`the cloud gave no reason for the failed login: ${(e as Error).message}`);
+      return undefined;
+    }
   }
 
   async sipAccount(): Promise<InstanceAccount> {
@@ -136,21 +220,29 @@ export class Cloud {
   /** Log in, then fetch the SIP account, retrying a TRANSIENT sipdata redirect. Right after a
    *  (re)install the sipdata GET can 302 to the login page because the freshly-set session cookie
    *  hasn't taken yet; that used to be a fatal `sipdata HTTP 302`. Re-log in (fresh cookie) and retry
-   *  a couple of times with a short backoff. A real failure (bad credentials -> login HTTP 4xx, or a
-   *  non-redirect sipdata error) is not retried. */
+   *  a couple of times with a short backoff. A real failure (a login the cloud refuses, or a
+   *  non-redirect sipdata error) is not retried. Still sent back to the login page after the last
+   *  try, the cloud is asked whether it is the account it refuses, unless login() has asked it
+   *  already: we do not follow redirects as the app does, so a refusal the cloud answered with 200
+   *  would otherwise pass for a session that is slow to start, and be tried for ever. */
   async loginAndSipAccount(
     email: string,
     password: string,
   ): Promise<InstanceAccount> {
     const attempts = 3;
     for (let attempt = 1; ; attempt++) {
+      let passedWith = 0; // the status this try's login passed with
       try {
-        await this.login(email, password);
+        passedWith = await this.login(email, password);
         return await this.sipAccount();
       } catch (e) {
         const msg = (e as Error).message || "";
         const transient = /sipdata HTTP 3\d\d/.test(msg); // a redirect = session not ready yet
-        if (!transient || attempt >= attempts) throw e;
+        if (!transient) throw e;
+        if (attempt >= attempts) {
+          const reason = passedWith === 200 ? await this.loginRefusal(email, password) : undefined;
+          throw reason ? new LoginRefusedError(reason) : e;
+        }
         log.warn(
           `${msg}; session not ready, re-logging in and retrying (attempt ${attempt}/${attempts - 1})`,
         );
@@ -179,11 +271,11 @@ export class Cloud {
       p(d.getSeconds()) +
       p(d.getMilliseconds(), 3);
     const username = `cfwunique_${user}_${ts}`;
+    keepAccountOutOfLogs(username, "<camera account>"); // before the request: its path has the name
     const password = randomUUID();
-    const res = await this.req(
-      `/tool/callmeapi/private/create_sip_account_no_mail_confirm/${username}/${realm}/${password}`,
-      { method: "POST", body: "" },
-    );
+    // The API takes the new account's password in the path; the log gets the request without it.
+    const create = `/tool/callmeapi/private/create_sip_account_no_mail_confirm/${username}/${realm}`;
+    const res = await this.req(`${create}/${password}`, { method: "POST", body: "" }, `${create}/<password>`);
     if (res.status !== 200)
       throw new Error(`create_sip_account HTTP ${res.status}`);
     log.info(`created unique SIP account ${username}`);
