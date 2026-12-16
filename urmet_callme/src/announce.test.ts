@@ -452,7 +452,8 @@ test("the target is told once that the clip's writer has begun, when the call ta
   );
   const announcer = new Announcer({ maxSeconds: 20 }, NO_HA, run, LIMITS, FETCHED);
   let begun = 0;
-  const target = { name: "Entrance", fifo: "/tmp/f.pcm", start: () => ({ over: new Promise<void>(() => {}), begun: () => void begun++ }) };
+  const over = new Promise<void>((end) => t.after(() => end())); // on until the test is done
+  const target = { name: "Entrance", fifo: "/tmp/f.pcm", start: () => ({ over, begun: () => void begun++ }) };
   assert.equal(await announcer.announce(target, "https://example.org/chime.mp3"), true, lines.join("\n"));
   assert.equal(begun, 1, "told once, at the call's first taking of the clip");
 });
@@ -460,9 +461,12 @@ test("the target is told once that the clip's writer has begun, when the call ta
 // ---- announcements in turn ------------------------------------------------------------------------
 
 /** A target like the Ipercom camera service: the call for each announcement is over when the test
- *  says so (recv's "TALK done"), well after its clip is all in the pipe. */
-function callsThatEnd(fifo = "/tmp/f.pcm") {
+ *  says so (recv's "TALK done"), well after its clip is all in the pipe. A call still on when the
+ *  test is done is over then, as the helper's end would make it: the line's backstop would otherwise
+ *  hold the test's process for its 60 s. */
+function callsThatEnd(t: TestContext, fifo = "/tmp/f.pcm") {
   const ends: (() => void)[] = [];
+  t.after(() => ends.forEach((end) => end()));
   const target = {
     name: "Entrance",
     fifo,
@@ -479,7 +483,7 @@ test("the next announcement's call is asked for only once the one before is over
   const lines = quietLog(t);
   const { kids, run } = standIns(t, WRITES_AT_ONCE);
   const announcer = new Announcer({ maxSeconds: 20 }, NO_HA, run, LIMITS, FETCHED);
-  const { target, ends } = callsThatEnd();
+  const { target, ends } = callsThatEnd(t);
   const first = announcer.announce(target, "https://example.org/one.mp3");
   const second = announcer.announce(target, "https://example.org/two.mp3");
   assert.equal(await first, true, lines.join("\n"));
@@ -534,7 +538,7 @@ test("an announcement whose call never came does not hold the line, though its w
   const lines = quietLog(t);
   const { kids, run } = standIns(t, WAITS_FOR_A_CALL, WRITES_AT_ONCE);
   const announcer = new Announcer({ maxSeconds: 20 }, NO_HA, run, LIMITS, FETCHED);
-  const { target, ends } = callsThatEnd();
+  const { target, ends } = callsThatEnd(t);
   const first = announcer.announce(target, "https://example.org/1.mp3");
   const second = announcer.announce(target, "https://example.org/2.mp3");
   while (!kids.length) await turn();
@@ -550,7 +554,7 @@ test("an announcement whose clip failed before any call took it lets the next on
   const lines = quietLog(t);
   const { run } = standIns(t, SOURCE_GONE, WRITES_AT_ONCE);
   const announcer = new Announcer({ maxSeconds: 20 }, NO_HA, run, LIMITS, FETCHED);
-  const { target, ends } = callsThatEnd();
+  const { target, ends } = callsThatEnd(t);
   const both = await Promise.all([announcer.announce(target, "https://example.org/gone.mp3"), announcer.announce(target, "https://example.org/2.mp3")]);
   // The first one's time on its call is not over (the helper gives it up 25 s on), but nothing of it
   // is on that call: the second does not wait for it.
@@ -563,7 +567,7 @@ test("the line goes on, after a while, past a target that never says its time on
   const lines = quietLog(t);
   const { run } = standIns(t, WRITES_AT_ONCE);
   const announcer = new Announcer({ maxSeconds: 20 }, NO_HA, run, { ...LIMITS, overMs: 100 }, FETCHED);
-  const { target, ends } = callsThatEnd();
+  const { target, ends } = callsThatEnd(t);
   const both = await Promise.all([announcer.announce(target, "https://example.org/1.mp3"), announcer.announce(target, "https://example.org/2.mp3")]);
   assert.deepEqual(both, [true, true], lines.join("\n"));
   assert.equal(ends.length, 2, "the second one's call was asked for, with the first one's never over");
@@ -602,7 +606,7 @@ test(`at most ${MAX_WAITING} announcements wait behind the one playing; one more
   const lines = quietLog(t);
   const { run } = standIns(t, WRITES_AT_ONCE);
   const announcer = new Announcer({ maxSeconds: 20 }, NO_HA, run, LIMITS, FETCHED);
-  const { target, ends } = callsThatEnd();
+  const { target, ends } = callsThatEnd(t);
   const inLine = Array.from({ length: MAX_WAITING + 1 }, (_, i) => announcer.announce(target, `https://example.org/${i + 1}.mp3`));
   assert.equal(await announcer.announce(target, "https://example.org/late.mp3"), false);
   const late = MAX_WAITING + 2;
@@ -624,8 +628,8 @@ test("announcements to different helpers do not wait for each other", async (t) 
   quietLog(t);
   const { run } = standIns(t, WRITES_AT_ONCE);
   const announcer = new Announcer({ maxSeconds: 20 }, NO_HA, run, LIMITS, FETCHED);
-  const a = callsThatEnd("/tmp/a.pcm");
-  const b = callsThatEnd("/tmp/b.pcm");
+  const a = callsThatEnd(t, "/tmp/a.pcm");
+  const b = callsThatEnd(t, "/tmp/b.pcm");
   assert.equal(await announcer.announce(a.target, "https://example.org/a.mp3"), true);
   // a's announcement is still on its call; b's goes all the same.
   assert.equal(await announcer.announce(b.target, "https://example.org/b.mp3"), true);
@@ -636,7 +640,7 @@ test("an announcement still waiting its turn is not started once the announcer s
   quietLog(t);
   const { run } = standIns(t, WRITES_AT_ONCE);
   const announcer = new Announcer({ maxSeconds: 20 }, NO_HA, run, LIMITS, FETCHED);
-  const { target, ends } = callsThatEnd();
+  const { target, ends } = callsThatEnd(t);
   assert.equal(await announcer.announce(target, "https://example.org/1.mp3"), true);
   const second = announcer.announce(target, "https://example.org/2.mp3");
   announcer.stop();

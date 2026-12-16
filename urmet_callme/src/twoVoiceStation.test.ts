@@ -416,7 +416,9 @@ test("CAMERA lines drive the camera flag; next camera goes to the helper with or
 
 test("the camera, as the pipeline gets it: one per place with a station, and a viewer is told what became of the request", async () => {
   const p = place();
-  const { svc, procs } = service(p, {}, { video: true });
+  // The helper that exits below is to be still away when the viewer comes: with the usual 10 ms it
+  // was sometimes back already on a busy machine, and the request went to it.
+  const { svc, procs } = service(p, { respawnMs: 1000 }, { video: true });
   svc.start();
   assert.deepEqual(svc.cameras(), [], "none before startVideo()");
   assert.equal(svc.startVideo(), true);

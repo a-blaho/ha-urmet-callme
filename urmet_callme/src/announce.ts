@@ -489,7 +489,10 @@ export class Announcer {
   }
 
   /** The target's word that an announcement's time on its call is over, or LIMITS.overMs after its
-   *  clip was written: the line does not wait for good on that word. */
+   *  clip was written: the line does not wait for good on that word. The timer is an ordinary one,
+   *  like startMs's: unref'd, it ended the wait only while something else kept the process alive
+   *  (Node 22 ran out of events first, with the next announcement still waiting its turn). A stop
+   *  is not held by it: the shutdown ends with process.exit. */
   private overOrLate(over: Promise<void>, id: number, name: string): Promise<void> {
     let timer: NodeJS.Timeout | undefined;
     const late = new Promise<void>((resolve) => {
@@ -500,7 +503,6 @@ export class Announcer {
         );
         resolve();
       }, this.limits.overMs);
-      timer.unref();
     });
     return Promise.race([over, late]).finally(() => clearTimeout(timer));
   }
