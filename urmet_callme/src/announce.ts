@@ -284,8 +284,11 @@ export async function fetchAudio(
   }
 }
 
-/** A URL as the log may show it: without a name and password in it. */
-const shownUrl = (url: string) => url.replace(/^(https?:\/\/)[^/?#]*@/i, "$1<credentials>@");
+/** A URL as the log may show it: without a name and password in it, and without its query and
+ *  fragment, where an address that is signed or carries a token has its key (Home Assistant's own
+ *  signed paths have it as `authSig`). The path says what was asked for. */
+const shownUrl = (url: string) =>
+  url.replace(/^(https?:\/\/)[^/?#]*@/i, "$1<credentials>@").replace(/([?#])[\s\S]*$/, "$1…");
 
 /** One `-progress` block (key=value lines up to `progress=...`) -> the fields we report. */
 export function parseProgress(block: string): {

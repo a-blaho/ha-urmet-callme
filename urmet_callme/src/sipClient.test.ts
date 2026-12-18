@@ -15,7 +15,9 @@ import {
   SipSocket,
   subjectCaller,
   uriUser,
+  type SipBinding,
 } from "./sipClient.js";
+import { keepAccountOutOfLogs, setLevel } from "./logger.js";
 import { stableUuid } from "./util.js";
 
 test("subjectCaller reads the calling device from the Subject header", () => {
@@ -234,6 +236,51 @@ test("REGISTER carries the stable instance id, answers the 407 with a digest, le
   assert.equal(req.body, '{"id":1,"type":"x"}');
   sock.reply(202, "Accepted");
   assert.equal((await send).status, 202);
+});
+
+test("a REGISTER's reply goes into the log once its bindings were read (onBindings); a compact Contact is read as one", async (t) => {
+  const logged = t.mock.method(console, "log", () => {});
+  setLevel("debug");
+  t.after(() => setLevel("info"));
+  const { sock, sip } = await connected();
+  const uuid = stableUuid("urmet-callme:chan");
+  const seen: SipBinding[][] = [];
+  sip.onBindings = (bindings) => {
+    seen.push(bindings);
+    keepAccountOutOfLogs("00_1E_E0_0A_0B_0C", "<test OUT account>"); // as the station discovery learns it
+  };
+  const reg = sip.register(3600);
+  await new Promise((r) => setImmediate(r));
+  sock.reply(200, "OK", [
+    `m: <sip:chan@203.0.113.9:51000;transport=tls>;+sip.instance="<urn:uuid:${uuid}>";expires=600`,
+    `m : <sip:chan@5.6.7.8:5060>;+sip.instance="<urn:uuid:aaaaaaaa-bbbb-cccc-dddd-001ee00a0b0c>";expires=3600`,
+  ]);
+  assert.equal(await reg, 200);
+  const other = { contact: "sip:chan@5.6.7.8:5060", instanceId: "aaaaaaaa-bbbb-cccc-dddd-001ee00a0b0c", push: false };
+  assert.deepEqual(sip.bindings(), [other]);
+  assert.deepEqual(seen, [[other]]);
+  await new Promise((r) => setImmediate(r)); // the reply's turn in the log
+  const lines = logged.mock.calls.map((c) => String(c.arguments[0]));
+  assert.ok(lines.some((l) => l.includes("registered (granted expires 600s)")), "the expiry of our own compact binding");
+  const dump = lines.find((l) => l.includes("<<< RAW inbound:") && l.includes("SIP/2.0 200 OK"));
+  assert.ok(dump, lines.join("\n"));
+  assert.doesNotMatch(dump!, /001ee00a0b0c/i);
+  assert.ok(dump!.includes("dddd-<test OUT account>>"), dump);
+});
+
+test("an inbound request goes into the log once it was read: the station an introduction names is not in it", async (t) => {
+  const logged = t.mock.method(console, "log", () => {});
+  setLevel("debug");
+  t.after(() => setLevel("info"));
+  const { sock, sip } = await connected();
+  sip.onIntroduction = ({ mac }) => keepAccountOutOfLogs(mac.replace(/:/g, "_"), "<intro OUT account>");
+  sock.request("MESSAGE", "intro-1", [], JSON.stringify({ type: "introduction_resp", mac: "00:1E:E0:0D:0E:0F", name: "Hall" }));
+  const lines = logged.mock.calls.map((c) => String(c.arguments[0])).filter((l) => l.includes("<<< "));
+  assert.equal(lines.length, 2, lines.join("\n"));
+  for (const line of lines) {
+    assert.doesNotMatch(line, /0D[:_]?0E[:_]?0F/i);
+    assert.ok(line.includes('"mac":"<intro OUT account>"'), line);
+  }
 });
 
 test("a MESSAGE reply is correlated by body id, inbound MESSAGEs are acked, keepalives are skipped", async () => {

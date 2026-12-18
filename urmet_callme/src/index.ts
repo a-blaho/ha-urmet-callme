@@ -272,6 +272,8 @@ async function main() {
     }
   }
 
+  if (stopping) return; // a stop request came while the doorbells were set up: no camera is started
+
   // Video (optional): the cameras of both families on one go2rtc, and the entities that exist
   // only with cameras (cameras.ts). The Ipercom service is built here, where its options are, and
   // kept for the stop: from its start on it may have a helper running, cameras or not.
@@ -290,6 +292,12 @@ async function main() {
       twoVoice,
       pipeline: () => new CameraPipeline(cfg.go2rtcPorts),
     });
+    // A stop request that came while they started found no pipeline to stop (stopServices stops
+    // what there is when it runs): go2rtc and the API port, started since, are stopped here.
+    if (stopping) {
+      cameras.pipeline?.stop();
+      return;
+    }
     if (cameras.ipercom) {
       if (cfg.twoWayAudio)
         log.info(

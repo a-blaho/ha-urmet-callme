@@ -92,6 +92,7 @@ typedef struct StationConfig {
   long long switch_nudge_ms; /* after a switch: keyframes are asked for this long */
   long long mic_wait_ms;     /* M: the viewer's voice must start within this */
   long long mic_linger_ms;   /* ...and counts as there for this long after it was last heard */
+  long long press_wait_ms;   /* a press that has waited this long for its turn is given up; 0 = never */
   int cam_cycle;             /* positions the station's '3' goes round */
   int redial_tries;          /* how often a call placed again is tried */
   int hold_rings;            /* hold a doorbell ring unanswered, to answer it or show it */
@@ -181,6 +182,8 @@ typedef struct Station {
    *        no tone, and the switch is answered when the call is up */
   char queue[2 * STATION_QUEUE];
   int queued;
+  long long press_ms[STATION_QUEUE]; /* when each press in the queue was asked for, the oldest first */
+  int presses;                       /* ...as many as there are '1's and '2's in it */
   long long tone_free_ms;  /* no tone before this: the last one is still going out */
   long long swap_until_ms; /* ...and no door, gate or '3' before this: the pause after a '3' */
   long long three_from_ms; /* ...and no '3' before this: a moment after the call's media came up */
@@ -250,8 +253,27 @@ static int st_tone(Station *S, char digit, long long now) {
   return S->ops->tone(S->ctx, digit) == 0;
 }
 
+static int st_is_press(char c) { return c == '1' || c == '2'; }
+
+/* The oldest press has left the queue: the presses keep their order in it, whatever else comes and
+ * goes around them, so the one that leaves is always the one asked for first. */
+static void st_press_out(Station *S) {
+  if (S->presses > 0) memmove(S->press_ms, S->press_ms + 1, sizeof S->press_ms[0] * (size_t)--S->presses);
+}
+
 static void st_pop(Station *S) {
-  if (S->queued > 0) memmove(S->queue, S->queue + 1, (size_t)--S->queued);
+  if (S->queued <= 0) return;
+  if (st_is_press(S->queue[0])) st_press_out(S);
+  memmove(S->queue, S->queue + 1, (size_t)--S->queued);
+}
+
+/* No more presses and switches can wait: as many as the control plane sends at most (it counts them,
+ * and an 's' is part of the switch behind it), or no room left beside the 's's of a call placed again
+ * (only with a cycle of more than STATION_QUEUE positions, which no station has). */
+static int st_full(const Station *S) {
+  int waiting = 0;
+  for (int i = 0; i < S->queued; i++) waiting += S->queue[i] != 's';
+  return waiting >= STATION_QUEUE || S->queued >= (int)sizeof S->queue;
 }
 
 /* One of the queue is told that it is not going out, and why: the control plane puts the line in
@@ -264,6 +286,7 @@ static void st_say_failed(Station *S, char c, const char *why) {
 static void st_fail_queue(Station *S, const char *why) {
   for (int i = 0; i < S->queued; i++) st_say_failed(S, S->queue[i], why);
   S->queued = 0;
+  S->presses = 0;
 }
 
 /* ...the switches only: the presses still go out. */
@@ -377,6 +400,14 @@ static void st_end_call(Station *S, long long now, const char *why) {
     return;
   }
   S->mic_until_ms = 0; /* the microphone's wish for open audio ends with its call */
+  /* ...and its voice is held back until an M for a call to come. The control plane says so too
+   * (Q, once the camera's end has reached it), but a press that answers a ring before then would
+   * carry the voice that was meant for the call that is over. */
+  if (!S->mic_muted) {
+    S->mic_muted = 1;
+    S->ops->mic_mute(S->ctx, 1);
+    ST_SAY(S, "[station] microphone: its call ended -> discarding its audio\n");
+  }
   st_camera_off(S, "the call carrying the picture ended");
 }
 
@@ -471,6 +502,31 @@ static void st_open_audio(Station *S, int talk, long long now) {
 }
 
 /* ---- the queue -------------------------------------------------------------------------------- */
+
+/* A press that has waited press_wait_ms for its turn is given up, and the control plane is told: a
+ * door opens when it was asked to, or not at all. The control plane stops waiting for the answer at
+ * a limit of its own, longer than this, and a tone that went out after that would open a door it
+ * had been told would stay shut (behind a row of camera switches, three seconds each, a press
+ * waited past it). The oldest press goes first, so the presses are still answered in the order they
+ * came, as the control plane takes the answers. */
+static void st_presses_expire(Station *S, long long now) {
+  if (!S->cfg.press_wait_ms) return;
+  while (S->presses > 0 && now - S->press_ms[0] >= S->cfg.press_wait_ms) {
+    int i = 0;
+    while (i < S->queued && !st_is_press(S->queue[i])) i++;
+    if (i == S->queued) { /* (none there after all: nothing to give up) */
+      S->presses = 0;
+      return;
+    }
+    const char c = S->queue[i];
+    const long long waited = now - S->press_ms[0];
+    memmove(S->queue + i, S->queue + i + 1, (size_t)(S->queued - i - 1));
+    S->queued--;
+    st_press_out(S);
+    ST_SAY(S, "[station] '%c' waited %lld ms for its turn -> given up\nRESULT %c fail (it waited too long for its turn)\n",
+           c, waited, c);
+  }
+}
 
 /* The head of the queue goes out when it may; the rest waits behind it. */
 static void st_send_due(Station *S, long long now) {
@@ -792,9 +848,10 @@ static void station_command(Station *S, char c, const char *arg, long long now) 
       ST_SAY(S, "RESULT N fail (no call up)\n");
       break;
     }
-    if (S->queued >= STATION_QUEUE) {
-      /* (Answered ahead of the ones that wait, and the control plane takes the answers of a kind
-       * in the order of its commands: with this many waiting, its results are off by one.) */
+    if (st_full(S)) {
+      /* (Answered ahead of the ones that wait, while the control plane takes the answers of a kind
+       * in the order of its commands: it sends no more than this many, so this is for whoever else
+       * writes the commands.) */
       ST_SAY(S, "RESULT N fail (too many presses and switches are waiting already)\n");
       break;
     }
@@ -805,11 +862,12 @@ static void station_command(Station *S, char c, const char *arg, long long now) 
   case '2':
     /* A door or gate press: on the call that is up, in its turn; with no call coming, one is
      * placed for it (or the held ring answered). */
-    if (S->queued >= STATION_QUEUE) {
+    if (st_full(S)) {
       ST_SAY(S, "RESULT %c fail (too many presses and switches are waiting already)\n", c);
       break;
     }
     S->queue[S->queued++] = c;
+    S->press_ms[S->presses++] = now;
     if (!st_call_coming(S) && !st_call(S, c == '1' ? "door" : "gate", 0, now)) {
       st_fail_queue(S, st_no_call(S));
       break;
@@ -858,6 +916,7 @@ static void station_tick(Station *S, long long now) {
     if ((S->audio_want || talk || mic_wanted) && S->audio == ST_AUDIO_CLOSED) st_open_audio(S, talk && !mic_wanted, now);
   }
   /* The presses and switches that wait: one, and the next when that one is out. */
+  st_presses_expire(S, now);
   st_send_due(S, now);
 
   /* The announcement: the call is held for the clip until it must have started; while it plays

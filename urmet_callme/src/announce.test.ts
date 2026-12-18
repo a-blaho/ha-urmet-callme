@@ -200,6 +200,13 @@ test("an audio URL in a message is fetched by the add-on, and handed to ffmpeg l
   assert.ok(readFileSync(fifo).equals(AUDIO), "ffmpeg was handed the file, whole");
   assert.ok(!lines.some((l) => l.includes("secret")), "a password in the address stays out of the log");
   assert.ok(lines.some((l) => l.includes('"https://<credentials>@example.org/chime.mp3"')), lines.join("\n"));
+
+  // A key in the query (a signed address, a token) stays out of it too; the address is fetched whole.
+  const signed = "http://homeassistant.local:8123/local/chime.mp3?authSig=eyJhbGciOi.key&x=1#t";
+  assert.equal(await announcer.announce({ name: "Entrance", fifo, start: () => true }, signed), true);
+  assert.equal(fetched[1], signed);
+  assert.ok(!lines.some((l) => /authSig|eyJhbGciOi|x=1|#t/.test(l)), lines.join("\n"));
+  assert.ok(lines.some((l) => l.includes('"http://homeassistant.local:8123/local/chime.mp3?…"')), lines.join("\n"));
 });
 
 test("an audio URL that cannot be fetched fails the announcement before ffmpeg is started", async (t) => {

@@ -92,7 +92,12 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
   entrance the station shows), one tone at a time (the media library takes 100 ms to send a tone
   and drops one that comes meanwhile, while liblinphone reports it sent); what waits for a call
   gets that call or is told that it failed, and nothing is left over for a later call, where a
-  press would open a door long after it was made; a call that is due again is not placed into a
+  press would open a door long after it was made; nor does a press wait for its turn for longer
+  than `press_wait_ms` (30 s, behind a row of camera switches): it is then given up and said to have
+  failed, before the control plane stops waiting for it (45 s). The control plane takes the answers
+  of a kind in the order of its commands and sends at most `STATION_QUEUE` presses and switches,
+  counting those it no longer waits for: the helper answers them in their turn, and one that found
+  the queue full was answered ahead of them. A call that is due again is not placed into a
   ring, and the camera or a pre-warm never answers one. An answered ring is the visitor's call: like
   a camera call it is kept while its picture may still come (its keyframe window, anew at its media
   and for a viewer who comes back), where a camera call placed for the viewer's next try would not
@@ -101,7 +106,9 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
   lets nothing through. The viewer's voice is held back from
   the helper's start until an `M`: a helper started again is told nothing of the switch, which
   reads off by then, and its first call with sound (a press that answers a ring) would otherwise
-  carry a microphone that was already on its way. The core looks at the media threads' state
+  carry a microphone that was already on its way. It is held back again when a call ends (unless
+  the call is placed again for a camera switch, where the view goes on): the control plane's `Q`
+  comes later, after the camera's end has reached it. The core looks at the media threads' state
   itself, at every command and every tick (`ops->look`): handed a copy once a round, it took the
   keyframe of the call before for the first of a call whose media had just come up.
 - **A 2Voice station is learned as the legacy app learns it.** For an account whose devices the
@@ -330,6 +337,9 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
   API port is `go2rtcGate.ts`: it passes on only what the WebRTC card and go2rtc's stream pages
   use (`RULES`), only for the add-on's streams (`OWN_STREAM`, `urmet_cam_<n>`), with a query of
   known parameters and a bounded body, and refuses everything else, a WebSocket upgrade included.
+  An upgrade it passes on gets nothing of the client's through until go2rtc has switched over
+  (`forwardUpgrade`): go2rtc 1.9.14 answers a handshake it refuses and then reads the connection on
+  as HTTP, so a request written behind the handshake reached the API unfiltered (measured).
   RTSP listens on 127.0.0.1 only. Something new the card needs goes into `RULES`, with a test,
   never by opening the API; `go2rtc.ts`'s hardening (modules, `allow_paths`, exec) stays behind it.
 - **The login stays out of the log.** People post the log (DOCS.md asks for a `debug` one), so it
@@ -349,6 +359,11 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
   learns it (`callme.ts`, `place.ts`, `cloud.ts`, `video.ts`, `stationDiscovery.ts`, `ipercom.ts`), a
   MAC-shaped one in every way it is written, and is replaced by a label that names no place
   (`<OUT account 2>`): a place's id can be made of the MAC a 2Voice station's account is named after.
+  It is handed over before a line names it: `sipClient.ts` writes a message to the log once it has
+  read it (`dispatch`), and the bindings of a REGISTER's reply reach the station discovery before
+  the reply is written (`onBindings`); a station that rings while none is known is handed over
+  before the ring's line. Nor is an announcement's address shown with its query (`shownUrl`,
+  `announce.ts`): a signed address has its key there.
   An Ipercom gateway is named in the place's answer (`sip_address`), which `debug` writes before the
   add-on reads it, so `fitForLog` learns that name from the field itself, in the line that has it.
 - **A posted log locates nobody.** The registrar's replies, which `debug` writes whole, name the

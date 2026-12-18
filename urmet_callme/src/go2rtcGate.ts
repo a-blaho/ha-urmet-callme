@@ -24,8 +24,8 @@ import {
   request as httpRequest,
   Server,
   ServerResponse,
+  STATUS_CODES,
 } from "node:http";
-import { connect as netConnect } from "node:net";
 import type { Duplex } from "node:stream";
 import { logger } from "./logger.js";
 
@@ -78,7 +78,10 @@ const RULES: Readonly<Record<string, Rule>> = {
 };
 
 /** Why a request may not go on to go2rtc, or nothing when it may. `websocket`: it asks for one.
- *  Fixed words, never anything of the request: the answer goes to whoever asked. */
+ *  Fixed words, never anything of the request: the answer goes to whoever asked. A path and a query
+ *  key are looked up among the rules' own names only: `constructor`, `__proto__` and `toString` are
+ *  names every object answers to, and a query naming one got its function as a shape to test the
+ *  value with, whose throw ended the add-on. */
 export function refusal(
   req: { method?: string; url?: string; headers: IncomingHttpHeaders },
   websocket: boolean,
@@ -89,7 +92,7 @@ export function refusal(
   const query = q < 0 ? "" : target.slice(q + 1);
   if (!QUERY_TEXT.test(query) || BAD_ESCAPE.test(query)) return "a query the pages never send";
   const method = req.method ?? "";
-  const rule = RULES[path];
+  const rule = Object.hasOwn(RULES, path) ? RULES[path] : undefined;
   if (!rule) {
     // A page: read, and that is all. The query is the page's own (go2rtc's file server ignores it).
     if (path.startsWith("/api") || !PAGE.test(path)) return "not a path of go2rtc's pages or of the card";
@@ -110,7 +113,7 @@ export function refusal(
   if (src.length !== 1 || !OWN_STREAM.test(src[0])) return "not one of the add-on's streams";
   for (const key of new Set(params.keys())) {
     if (key === "src") continue;
-    const shape = rule.also?.[key];
+    const shape = rule.also && Object.hasOwn(rule.also, key) ? rule.also[key] : undefined;
     const values = params.getAll(key);
     if (!shape || values.length !== 1 || !shape.test(values[0])) return "a query this path does not take";
   }
@@ -144,18 +147,34 @@ export function forwardRequest(
   req.pipe(proxyReq);
 }
 
-/** Hand a WebSocket over to go2rtc's API: the request as it came, then the bytes both ways. */
+/** Hand a WebSocket over to go2rtc's API: the request with its own headers and, once go2rtc has
+ *  switched the connection over (101), the bytes both ways. Nothing of the client's goes on before
+ *  that: go2rtc answers a handshake it turns down (a version it does not take, a key missing) with an
+ *  ordinary HTTP error and keeps the connection open, and what the client wrote behind the handshake
+ *  was read by go2rtc as requests of their own, past this filter (measured on 1.9.14: a PUT behind a
+ *  refused handshake added a stream). A handshake turned down gets go2rtc's status, in fixed words,
+ *  and both connections are closed. */
 export function forwardUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer, socketPath: string): void {
-  const up = netConnect({ path: socketPath }, () => {
-    let raw = `${req.method} ${req.url} HTTP/1.1\r\n`;
-    for (let i = 0; i < req.rawHeaders.length; i += 2) raw += `${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}\r\n`;
-    up.write(raw + "\r\n");
-    if (head && head.length) up.write(head);
-    up.pipe(socket);
-    socket.pipe(up);
+  const up = httpRequest({ socketPath, path: req.url, method: req.method, headers: req.headers, agent: false });
+  up.on("upgrade", (res: IncomingMessage, go2rtc: Duplex, go2rtcHead: Buffer) => {
+    let raw = `HTTP/1.1 101 ${STATUS_CODES[101]}\r\n`;
+    for (let i = 0; i < res.rawHeaders.length; i += 2) raw += `${res.rawHeaders[i]}: ${res.rawHeaders[i + 1]}\r\n`;
+    socket.write(raw + "\r\n");
+    if (go2rtcHead.length) socket.write(go2rtcHead);
+    if (head.length) go2rtc.write(head);
+    go2rtc.on("error", () => socket.destroy());
+    socket.on("close", () => go2rtc.destroy());
+    go2rtc.pipe(socket);
+    socket.pipe(go2rtc);
+  });
+  up.on("response", (res: IncomingMessage) => {
+    res.resume();
+    const status = res.statusCode && res.statusCode >= 400 && res.statusCode <= 599 ? res.statusCode : 502;
+    socket.end(`HTTP/1.1 ${status} ${STATUS_CODES[status] ?? ""}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
   });
   up.on("error", () => socket.destroy());
   socket.on("error", () => up.destroy());
+  up.end();
 }
 
 const REFUSED = "This port serves the add-on's cameras to the WebRTC card and go2rtc's stream pages, and nothing else.\n";
@@ -206,23 +225,36 @@ export function gateServer(socketPath: string = GO2RTC_API_SOCKET): Server {
 const RETRY_MS = 10000;
 
 /** Serve the API port on every interface, as go2rtc did. A port that is taken (another go2rtc, say)
- *  is tried again every RETRY_MS, with one line in the log, until it is free. */
+ *  is tried again every RETRY_MS, with one line in the log, until it is free. A server that listens
+ *  reports a connection it could not take (no file descriptor left, say) as an error too: that is no
+ *  reason to listen again, which throws on a listening server and ended the add-on. A run of those
+ *  is a line in the log, and another with their count once a connection is taken again. */
 export function startGate(
   port: number,
   socketPath: string = GO2RTC_API_SOCKET,
   retryMs = RETRY_MS,
-): { stop(): void } {
+): { server: Server; stop(): void } {
   const server = gateServer(socketPath);
   let stopped = false;
   let failed = false;
+  let untaken = 0;
   let retry: NodeJS.Timeout | undefined;
   const open = () => {
     server.listen(port, () => {
       if (failed) log.info(`API port :${port} is free again: the cameras are served there`);
     });
   };
+  server.on("connection", () => {
+    if (!untaken) return;
+    log.info(`API port :${port} takes connections again (${untaken} could not be taken)`);
+    untaken = 0;
+  });
   server.on("error", (e: NodeJS.ErrnoException) => {
     if (stopped) return;
+    if (server.listening) {
+      if (!untaken++) log.warn(`API port :${port}: a connection could not be taken (${e.code ?? e.message})`);
+      return;
+    }
     if (!failed)
       log.error(
         `API port :${port} cannot be served (${e.code ?? e.message}): the WebRTC card cannot reach the cameras ` +
@@ -233,6 +265,7 @@ export function startGate(
   });
   open();
   return {
+    server,
     stop() {
       stopped = true;
       clearTimeout(retry);

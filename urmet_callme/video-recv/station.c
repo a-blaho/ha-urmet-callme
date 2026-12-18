@@ -529,6 +529,10 @@ static StationConfig config_from_env(long long keepalive_ms) {
       .switch_nudge_ms = 5000,
       .mic_wait_ms = 30000,
       .mic_linger_ms = 5000,
+      /* A press waits this long for its turn at most: a call's set-up (STREAMS_TIMEOUT_MS) and some
+       * camera switches fit in it, and the control plane gives up on its answer later (45 s,
+       * twoVoiceStation.ts OPEN_TIMEOUT_MS), so it is told before then whether the door opened. */
+      .press_wait_ms = 30000,
       .cam_cycle = cycle > 0 ? cycle : 4,
       .redial_tries = 3,
       .hold_rings = getenv("STATION_ANSWER_RING") != NULL,

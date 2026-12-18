@@ -16,7 +16,7 @@ import { DoorbellRing } from "./doorbell.js";
 import { keepAccountOutOfLogs, logger } from "./logger.js";
 import { macHeaderOf, Place } from "./place.js";
 import { buildBody } from "./query.js";
-import { callerName, SipClient, subjectCaller, uriUser } from "./sipClient.js";
+import { callerName, SipClient, subjectCaller, uriUser, type SipBinding } from "./sipClient.js";
 import { stationStore, type StationStore } from "./station.js";
 import { stationHelperUuid } from "./util.js";
 
@@ -34,7 +34,7 @@ export function macUserOfInstance(instanceId: string): string {
 }
 
 /** What the discovery needs of the instance account's SIP client (sipClient.ts SipClient). */
-export type StationSip = Pick<SipClient, "onIntroduction" | "onInvite" | "sendCallme" | "bindings">;
+export type StationSip = Pick<SipClient, "onIntroduction" | "onInvite" | "onBindings" | "sendCallme" | "bindings">;
 
 export class StationDiscovery {
   /** The synthesized place, once built. */
@@ -102,18 +102,22 @@ export class StationDiscovery {
       }
       this.introResolve?.();
     };
+    sip.onBindings = (bindings) => bindings.forEach((b) => this.deviceOf(b, place));
     const onRing = this.onRing;
     if (onRing)
       sip.onInvite = ({ headers, callId }) => {
         const from = headers["from"] || "";
         const caller = callerName(from);
         const subj = subjectCaller(headers);
+        // A caller whose account is a MAC is a device's, which is what a station is taken for
+        // below: kept out of the log before the line that names the ring.
+        const user = uriUser(from);
+        if (macHeaderOf(user)) keepAccountOutOfLogs(user, "<OUT account>");
         log.info(
           `DOORBELL RING on the instance account (place ${place.id}): ${caller}${subj.id ? ` [${subj.type ?? "?"} ${subj.id}]` : ""} (call ${callId})`,
         );
         // The app learns no station from a ring: here one names the station only while none is
         // known, and only a caller whose account is a MAC, as a device's is. It never replaces one.
-        const user = uriUser(from);
         if (!place.outgoingUser && macHeaderOf(user)) this.setStation(place, user, "ring");
         try {
           onRing({ placeId: place.id, from, caller, callerId: subj.id, callerType: subj.type });
@@ -174,15 +178,26 @@ export class StationDiscovery {
     const me = this.instance().username;
     const helper = stationHelperUuid(place.incomingUser, place.id).toLowerCase();
     for (const b of bindings) {
-      const user = macUserOfInstance(b.instanceId);
+      const user = this.deviceOf(b, place);
       const ours = b.instanceId.toLowerCase() === helper;
       log.debug(
         `  binding: push=${b.push} instance=${b.instanceId ? "yes" : "no"} -> ${b.push ? "(phone, skipped)" : ours ? "(the add-on's station helper, skipped)" : user || "(no mac node)"}`,
       );
-      if (b.push || ours) continue;
       if (user && user !== me) users.add(user);
     }
     return [...users];
+  }
+
+  /** The device a binding of the account is, by the account its instance id ends in (its MAC); ""
+   *  for a phone (push parameters) and for the add-on's own station helper. A device's account is
+   *  kept out of the log as it is found: the census reads the bindings when a REGISTER's reply has
+   *  been read (onBindings), before that reply is written to the log, and before any line here
+   *  names it. */
+  private deviceOf(b: SipBinding, place: Place): string {
+    if (b.push || b.instanceId.toLowerCase() === stationHelperUuid(place.incomingUser, place.id).toLowerCase()) return "";
+    const user = macUserOfInstance(b.instanceId);
+    if (user && user !== this.instance().username) keepAccountOutOfLogs(user, "<OUT account>");
+    return user;
   }
 
   /** Set the station from the current SIP bindings. No-op when none are present (device offline);

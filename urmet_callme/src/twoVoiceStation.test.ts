@@ -571,17 +571,41 @@ test("onRinging: whoever shows what can be done at a place is told when its ring
   await stopped;
 });
 
-test("a tone with no reply in time rejects and frees its queue slot", async () => {
+test("a tone with no reply in time rejects, and keeps its place until the helper answers it", async () => {
   const p = place();
-  const { svc, procs } = service(p, { openTimeoutMs: 20 });
+  const { svc, procs } = service(p, { openTimeoutMs: 150 });
   svc.start();
   const c = procs.spawns[0];
   await assert.rejects(svc.open(p.id, "door"), /no reply/);
-  // The next press gets its own reply, not the late one meant for the first.
-  const second = svc.open(p.id, "gate");
+  // The helper answers every press in its turn: the first one's answer, when it comes, is that
+  // press's, and the next press gets its own.
+  let settled = false;
+  const second = svc.open(p.id, "gate").finally(() => (settled = true));
+  await flush();
+  c.say("RESULT 1 ok");
+  await flush();
+  assert.equal(settled, false, "the late answer is not taken for the next press");
+  c.say("RESULT 2 fail (the station call could not be placed)");
+  await assert.rejects(second, /open failed \(the station call could not be placed\)/);
+});
+
+test("no more presses and switches go to the helper than it keeps waiting: the one too many is refused here", async () => {
+  const p = place();
+  const { svc, procs } = service(p, { openTimeoutMs: 5000, switchTimeoutMs: 5000 });
+  svc.start();
+  const c = procs.spawns[0];
+  const waiting = Array.from({ length: 32 }, () => svc.open(p.id, "door"));
+  await assert.rejects(svc.open(p.id, "gate"), /too many presses and switches are waiting already/);
+  assert.equal(await svc.nextCamera(p.id), false, "a switch too");
+  await flush();
+  assert.equal(c.cmds, "1\n".repeat(32), "the one too many never reaches the helper");
+  for (let i = 0; i < 32; i++) c.say("RESULT 1 ok");
+  await Promise.all(waiting);
+  const more = svc.open(p.id, "gate");
   await flush();
   c.say("RESULT 2 ok");
-  await second;
+  await more;
+  await svc.stop();
 });
 
 test("stop() terminates every helper and resolves once they have exited", async () => {

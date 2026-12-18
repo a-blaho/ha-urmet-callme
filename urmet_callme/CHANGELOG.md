@@ -186,7 +186,9 @@ panel and a station. The everyday paths are as they were. What changed on purpos
 
 - **2Voice:** a press, a "next camera" or an announcement that waits for a call which then fails is
   failed with a reason (`open failed (the station ended the call)`), never kept for a later call;
-  more than 32 waiting are refused. A camera without a picture after 12 s stops without cutting a
+  a press that has waited 30 s for its turn (behind a row of "next camera" presses) is failed too
+  (`it waited too long for its turn`), rather than open the door late; more than 32 waiting are
+  refused. A camera without a picture after 12 s stops without cutting a
   press, an announcement or your voice on the call. A "next camera" in the first 1.5 s of a call
   waits for it to settle, and one pressed while the camera waits for its own call goes to that
   call. One that must call the station again while the station rings fails (`the station is

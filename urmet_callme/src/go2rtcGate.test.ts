@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, request, Server } from "node:http";
-import { AddressInfo, connect } from "node:net";
+import { AddressInfo, connect, createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gateServer, MAX_BODY, OWN_STREAM, refusal, startGate } from "./go2rtcGate.js";
@@ -72,6 +72,15 @@ test("go2rtc is never sent to an address someone gave it, nor takes media into a
   const offer = { "content-length": "10" };
   assert.ok(ask("POST", "/api/webrtc?dst=urmet_cam_0", offer));
   assert.ok(ask("POST", "/api/webrtc?src=webrtc%3Ahttp%3A%2F%2F10.0.0.1%2F", offer));
+});
+
+test("a name every object answers to is no rule's: refused, and nothing throws (one such request ended the add-on)", () => {
+  for (const key of ["constructor", "__proto__", "toString", "hasOwnProperty", "valueOf"]) {
+    assert.equal(ask("GET", `/api/streams?src=urmet_cam_0&${key}=x`), "a query this path does not take", key);
+    assert.equal(ask("GET", `/api/ws?src=urmet_cam_0&${key}=x`, {}, true), "a query this path does not take", key);
+    assert.ok(ask("GET", key), key);
+    assert.ok(ask("GET", `/${key}`, {}, true), key);
+  }
 });
 
 test("a request is read the way go2rtc would read it, or refused", () => {
@@ -240,6 +249,61 @@ test("the API port passes on what may go on, as it came, and keeps the rest from
   ]);
 });
 
+/** What stands in for go2rtc turning a WebSocket handshake down the way 1.9.14 does (gorilla's
+ *  upgrader): an ordinary 400 on a connection kept open, which reads on. Keeps every byte it got. */
+async function refusingGo2rtc(t: { after(fn: () => void): void }): Promise<{ path: string; got: () => string }> {
+  let got = "";
+  const server = createNetServer((socket) => {
+    let answered = false;
+    socket.on("data", (chunk) => {
+      got += chunk;
+      if (!answered && got.includes("\r\n\r\n")) {
+        answered = true;
+        socket.write("HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\n\r\nBad Request");
+      }
+    });
+    socket.on("error", () => undefined);
+  });
+  const dir = mkdtempSync(join(tmpdir(), "go2rtc-"));
+  const path = join(dir, "api.sock");
+  t.after(() => {
+    server.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await new Promise<void>((resolve) => server.listen(path, resolve));
+  return { path, got: () => got };
+}
+
+test("nothing written behind a WebSocket handshake reaches go2rtc unless it switched over (a PUT did, on 1.9.14)", async (t) => {
+  const go2rtc = await refusingGo2rtc(t);
+  const port = await listening(t, gateServer(go2rtc.path));
+  const behind = "PUT /api/streams?name=evil&src=rtsp%3A%2F%2F127.0.0.1%3A1%2Fx HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n";
+  const answer = await new Promise<string>((resolve) => {
+    let got = "";
+    const socket = connect(port, HERE, () => {
+      // Behind the handshake in the same write (the server reads it with the request's head), and
+      // again once go2rtc's answer has come.
+      socket.write(
+        "GET /api/ws?src=urmet_cam_0 HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
+          "Sec-WebSocket-Version: 12\r\n\r\n" + behind,
+      );
+    });
+    socket.setEncoding("utf8");
+    socket.setTimeout(1000, () => socket.destroy()); // a connection left open to go2rtc is closed here
+    socket.on("data", (chunk) => {
+      got += chunk;
+      if (!socket.writableEnded) socket.write(behind, () => undefined);
+    });
+    socket.on("error", () => undefined);
+    socket.on("close", () => resolve(got));
+  });
+  assert.match(answer, /^HTTP\/1\.1 400 Bad Request\r\n/, "the client gets go2rtc's status");
+  assert.ok(!answer.includes("Bad Request\r\n\r\nBad"), "in fixed words, without go2rtc's body");
+  await new Promise((r) => setTimeout(r, 50));
+  assert.match(go2rtc.got(), /^GET \/api\/ws\?src=urmet_cam_0 HTTP\/1\.1\r\n/, "the handshake went on");
+  assert.ok(!go2rtc.got().includes("PUT"), "nothing behind it did");
+});
+
 test("the API port says so while go2rtc is not up", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "go2rtc-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -267,4 +331,17 @@ test("a taken API port is tried again until it is free, and served then", async 
     page = await send(port, "GET", "/api/streams").catch(() => page);
   }
   assert.equal(page.body, "go2rtc answers /api/streams for homeassistant.local:1984");
+});
+
+test("a connection the listening API port could not take does not make it listen again", async (t) => {
+  const go2rtc = await go2rtcStandIn(t);
+  const gate = startGate(0, go2rtc.path, 20);
+  t.after(() => gate.stop());
+  await new Promise<void>((resolve) => (gate.server.listening ? resolve() : gate.server.once("listening", () => resolve())));
+  const port = (gate.server.address() as AddressInfo).port;
+  // What Node reports when it could not accept a connection (no file descriptor left).
+  gate.server.emit("error", Object.assign(new Error("accept EMFILE"), { code: "EMFILE", syscall: "accept" }));
+  await new Promise((r) => setTimeout(r, 80)); // past the retry: a listen() then would have thrown
+  assert.equal(gate.server.listening, true);
+  assert.equal((await send(port, "GET", "/api/streams")).body, "go2rtc answers /api/streams for homeassistant.local:1984");
 });

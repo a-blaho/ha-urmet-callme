@@ -49,6 +49,8 @@ const COMPACT = new Map(
     f: "from", s: "subject", k: "supported", t: "to", v: "via",
   }),
 );
+/** A Contact header's line in a message as it came, in the long form or the compact one (`m:`). */
+const CONTACT_LINE = /^(?:contact|m)[ \t]*:/i;
 /** The most of a header that callerName and uriUser search. Theirs is far shorter, and a pattern
  *  that does not match takes time with the square of the text it is tried on. */
 const HEADER_READ = 1024;
@@ -247,6 +249,11 @@ export class SipClient {
    *  family) answer an `introduction_req` (sent to the shared account) with their MAC and a human
    *  name -- the app's device-discovery for devices the cloud does not list. */
   onIntroduction?: (info: { mac: string; name: string }) => void;
+
+  /** Fires when a REGISTER's 200 has been read, with the account's other bindings (bindings()).
+   *  Before that reply is written to the log: a device's instance id ends in its MAC, which is a
+   *  station's account, and the station discovery keeps it out of the log from there on. */
+  onBindings?: (bindings: SipBinding[]) => void;
 
   private closing = false; // set by close() so an intentional teardown doesn't log as an error
 
@@ -509,10 +516,13 @@ export class SipClient {
   private dispatch(headers: Record<string, string>, body: string) {
     const start = headers._start;
     if (!start.trim()) return;
-    log.debug(
-      `<<< RAW inbound:\n${headers._raw}${body ? "\n\n" + body : ""}\n---`,
-    );
+    // A message goes into the log once it has been read: an account it names that the add-on
+    // learns from it (an introduction's station, a ring's, a REGISTER's list of bindings) is kept
+    // out of the log by then, in this message too (logger.ts keepAccountOutOfLogs). A request is
+    // read here; a reply by the request that waits for it, which goes on once this has returned.
+    const show = () => log.debug(`<<< RAW inbound:\n${headers._raw}${body ? "\n\n" + body : ""}\n---`);
     if (start.startsWith("SIP/2.0")) {
+      setImmediate(show);
       const status = parseInt(start.split(" ")[1], 10);
       // Learn our public mapping from Flexisip's NAT annotations on our top Via.
       const via = headers["via"] || "";
@@ -570,6 +580,7 @@ export class SipClient {
       log.info(`inbound call ${callId} ended (BYE)`);
     } else if (method === "ACK")
       log.info(`inbound ACK for ${callId} - call established`);
+    show();
   }
 
   private respondTo(
@@ -601,7 +612,11 @@ export class SipClient {
   }
 
   private onInboundMessage(headers: Record<string, string>, body: string) {
-    log.debug(`<<< inbound MESSAGE: ${body.slice(0, 160)}`);
+    this.readMessage(body);
+    log.debug(`<<< inbound MESSAGE: ${body.slice(0, 160)}`); // once read: see dispatch
+  }
+
+  private readMessage(body: string) {
     let obj: unknown;
     try {
       obj = JSON.parse(body);
@@ -644,7 +659,7 @@ export class SipClient {
     if (res && res.status === 200) {
       const line = (res.headers["_raw"] || "")
         .split("\r\n")
-        .find((l) => /^contact:/i.test(l) && l.includes(uuid));
+        .find((l) => CONTACT_LINE.test(l) && l.includes(uuid));
       // Granted lifetime: prefer `expires=` on OUR Contact binding, else the top-level `Expires`
       // header, else the value we requested (Flexisip echoes one of the first two).
       let granted = expires;
@@ -666,13 +681,18 @@ export class SipClient {
       // API lists no devices at all.
       this.otherBindings = (res.headers["_raw"] || "")
         .split("\r\n")
-        .filter((l) => /^contact:/i.test(l) && !l.includes(uuid))
+        .filter((l) => CONTACT_LINE.test(l) && !l.includes(uuid))
         .map((l) => ({
           contact: /<([^>]+)>/.exec(l)?.[1] || "",
           instanceId:
             /\+sip\.instance="?<?urn:uuid:([^">]+)>?"?/.exec(l)?.[1] || "",
           push: /pn-provider=|pn-prid=/i.test(l),
         }));
+      try {
+        this.onBindings?.(this.otherBindings);
+      } catch {
+        /* a handler's error must not fail the registration */
+      }
       log.info(`registered (granted expires ${granted}s)`);
     }
     return res?.status ?? 0;

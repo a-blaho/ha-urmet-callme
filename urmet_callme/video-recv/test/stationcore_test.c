@@ -107,7 +107,7 @@ static const StationConfig CFG = {
     .keepalive_ms = 2000, .prewarm_hold_ms = 15000, .setup_ms = 20000, .talk_start_ms = 25000,
     .switch_gap_ms = 1500, .redial_delay_ms = 2500, .swap_pause_ms = 3000, .tone_gap_ms = 300,
     .idle_ms = 10000, .keyframe_ms = 12000, .nudge_ms = 1000, .switch_nudge_ms = 5000,
-    .mic_wait_ms = 30000, .mic_linger_ms = 5000, .cam_cycle = 4, .redial_tries = 3,
+    .mic_wait_ms = 30000, .mic_linger_ms = 5000, .press_wait_ms = 30000, .cam_cycle = 4, .redial_tries = 3,
     .hold_rings = 1, .video = 1, .audio_at_start = 0, .talk_digit = '4',
 };
 
@@ -158,6 +158,12 @@ static void ended(Rig *R) { station_call_ended(&R->S, R->now); }
 static int ring(Rig *R) { return station_ring(&R->S); }
 static void ring_over(Rig *R) { station_ring_ended(&R->S); }
 static void forget(Rig *R) { R->did[0] = '\0'; } /* what was done so far is not what the test is about */
+/* How often `what` is in what the core did since the last look. */
+static int times(const Rig *R, const char *what) {
+  int n = 0;
+  for (const char *p = R->did; (p = strstr(p, what)) != NULL; p += strlen(what)) n++;
+  return n;
+}
 
 /* What the core did since the last look is exactly `want` ("" = nothing). */
 static void took_at(Rig *R, const char *want, const char *what, int line) {
@@ -310,6 +316,86 @@ TEST(tones_one_at_a_time) {
   for (int i = 0; i < STATION_QUEUE + 1; i++) cmd(&R, '1');
   TOOK(&R, "place door|RESULT 1 fail (too many presses and switches are waiting already)", "the press that finds the queue full fails at once");
   CHECK(R.S.queued == STATION_QUEUE, "the others wait");
+}
+
+TEST(press_waits_too_long) {
+  Rig R;
+  /* a press behind a row of camera switches, three seconds each: given up once it has waited
+   * press_wait_ms, before the control plane stops waiting for its answer, and its tone never goes
+   * out: a door opens when it was asked to, or not at all */
+  rig(&R, &CFG);
+  camera_live(&R);
+  for (int i = 0; i < 12; i++) cmd(&R, 'N');
+  cmd(&R, '1');
+  run(&R, CFG.press_wait_ms - 100);
+  CHECK(times(&R, "RESULT 1") == 0, "the press waits its turn behind the switches");
+  CHECK(times(&R, "RESULT N ok") > 0 && times(&R, "RESULT N ok") < 12, "while they go out, one after the other");
+  run(&R, 200);
+  CHECK(times(&R, "RESULT 1 fail (it waited too long for its turn)") == 1, "it is given up once it has waited press_wait_ms");
+  run(&R, 20000);
+  CHECK(times(&R, "RESULT N ok") == 12, "the switches go out all the same");
+  CHECK(times(&R, "tone 1") == 0, "and the door's tone never does");
+  CHECK(R.S.presses == 0 && R.S.queued == 0, "nothing is left");
+
+  /* two of them are given up in the order they came, as the control plane takes the answers */
+  rig(&R, &CFG);
+  camera_live(&R);
+  for (int i = 0; i < 12; i++) cmd(&R, 'N');
+  cmd(&R, '2');
+  run(&R, 1000);
+  cmd(&R, '1');
+  forget(&R);
+  run(&R, CFG.press_wait_ms + 1000);
+  const char *gate = strstr(R.did, "RESULT 2 fail"), *door = strstr(R.did, "RESULT 1 fail");
+  CHECK(gate && door && gate < door, "the gate's press first, then the door's");
+
+  /* a press dropped with its call leaves no time behind: the next one waits on its own clock */
+  rig(&R, &CFG);
+  cmd(&R, '1');
+  run(&R, CFG.setup_ms + 100);
+  TOOK(&R, "place door|RESULT 1 fail (the call never came up)|end", "the call does not come up");
+  CHECK(R.S.presses == 0, "no press is left waiting");
+  run(&R, CFG.press_wait_ms);
+  cmd(&R, '1');
+  media(&R);
+  run(&R, 50);
+  TOOK(&R, "place door|tone 1|RESULT 1 ok", "the next press goes out");
+
+  /* what may wait is counted as the control plane counts it, by the presses and switches: the '3's
+   * of a call placed again for a switch are part of that switch */
+  StationConfig open = CFG;
+  open.audio_at_start = 1;
+  rig(&R, &open);
+  view(&R, "rtsp://127.0.0.1:8554/cam");
+  media(&R);
+  R.in.keyframe_seen = 1;
+  watch(&R, 450);
+  R.S.pos = 2; /* the call placed again for the switch below starts with two '3's on the way */
+  cmd(&R, 'N');
+  for (int i = 0; i < STATION_QUEUE - 2; i++) cmd(&R, '1');
+  CHECK(R.S.queued == STATION_QUEUE + 1, "two '3's on the way, the switch and the presses");
+  forget(&R);
+  cmd(&R, '2');
+  TOOK(&R, "", "the last one that fits is taken");
+  cmd(&R, '1');
+  TOOK(&R, "RESULT 1 fail (too many presses and switches are waiting already)", "one more is refused");
+
+  /* and never more than there is room for: the 's's of a call placed again round a long cycle take
+   * the room of the presses */
+  StationConfig wide = open;
+  wide.cam_cycle = 60;
+  rig(&R, &wide);
+  view(&R, "rtsp://127.0.0.1:8554/cam");
+  media(&R);
+  R.in.keyframe_seen = 1;
+  watch(&R, 450);
+  R.S.pos = 58; /* the call placed again starts with 58 's' and the '3' */
+  cmd(&R, 'N');
+  CHECK(R.S.again && R.S.queued == 59, "the switch's way takes 59 places");
+  forget(&R);
+  for (int i = 0; i < 10; i++) cmd(&R, '1');
+  CHECK(times(&R, "RESULT 1 fail (too many presses and switches are waiting already)") == 5, "5 presses fit beside it, 5 do not");
+  CHECK(R.S.queued == (int)sizeof R.S.queue && R.S.presses == 5, "the queue is full, and no further");
 }
 
 TEST(call_refused) {
@@ -1932,6 +2018,40 @@ TEST(microphone) {
   watch(&R, CFG.switch_gap_ms);
   watch(&R, CFG.switch_gap_ms + 500);
   TOOK(&R, "end|place camera|tone 3|RESULT N ok", "the call placed again keeps its audio closed");
+
+  /* the voice goes with its call: held back as soon as the call is over, before the control
+   * plane's Q reaches the helper, so a press that answers a ring meanwhile carries none of it */
+  rig(&R, &CFG);
+  camera_live(&R);
+  cmd(&R, 'M');
+  watch(&R, 50);
+  TOOK(&R, "tone 4", "the audio opened for the microphone");
+  CHECK(R.muted == 0, "the voice is passed on");
+  ended(&R);
+  TOOK(&R, "end|publish -|CAMERA end", "the station ends the call");
+  CHECK(R.muted == 1, "the voice is held back at once");
+  ring(&R);
+  cmd(&R, '1');
+  media(&R);
+  R.in.mic_active = 1;
+  run(&R, 50);
+  TOOK(&R, "RING held|answer|tone 1|RESULT 1 ok", "a press answers the next ring");
+  CHECK(R.muted == 1, "and carries none of the voice");
+
+  /* ...but not when the call is placed again for a switch: the view goes on, and so does the voice */
+  StationConfig open = CFG;
+  open.audio_at_start = 1;
+  rig(&R, &open);
+  view(&R, "rtsp://127.0.0.1:8554/cam");
+  media(&R);
+  R.in.keyframe_seen = 1;
+  watch(&R, 450);
+  cmd(&R, 'M');
+  CHECK(R.muted == 0, "the voice is passed on");
+  cmd(&R, 'N');
+  CHECK(R.S.again && R.S.phase == ST_CALL_NONE, "the call is ended, to be placed again for the switch");
+  CHECK(R.muted == 0, "and the voice stays passed on for it");
+  forget(&R);
 }
 
 /* ---- the whole table: a door press in every state --------------------------------------------- */
@@ -2176,6 +2296,7 @@ TEST(receives_only) {
 int main(void) {
   RUN(door_press, "a door press: the call, the tone at its media, the keep-alive");
   RUN(tones_one_at_a_time, "tones go out one at a time, in the order of the presses");
+  RUN(press_waits_too_long, "a press that waits too long for its turn is given up");
   RUN(call_refused, "a refused call fails the presses and is not tried again");
   RUN(call_never_up, "a call that does not come up");
   RUN(call_not_placed, "a call that cannot be placed");

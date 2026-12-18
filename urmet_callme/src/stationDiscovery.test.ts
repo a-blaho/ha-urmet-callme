@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { DoorbellRing } from "./doorbell.js";
+import { fitForLog, setLevel } from "./logger.js";
 import type { SipBinding } from "./sipClient.js";
 import type { StationStore } from "./station.js";
 import { macUserOfInstance, StationDiscovery, type StationSip } from "./stationDiscovery.js";
@@ -25,6 +26,7 @@ const device = (mac = "001ee00338f8", push = false): SipBinding => ({
 class FakeSip implements StationSip {
   onIntroduction?: StationSip["onIntroduction"];
   onInvite?: StationSip["onInvite"];
+  onBindings?: StationSip["onBindings"];
   sent: { to: string; body: Record<string, unknown>; waitReply: boolean }[] = [];
   census: SipBinding[] = [];
   answer?: { mac: string; name: string };
@@ -113,6 +115,44 @@ test("introduce(): no device answers in time, so the registrar's census is read:
   assert.equal(p.outgoingUser, STATION);
   assert.deepEqual(kept, { [p.id]: STATION });
   assert.deepEqual(learned, [STATION]);
+});
+
+test("a first run names no station the census finds in the log: kept out as a REGISTER's reply is read, before any line", async (t) => {
+  const logged = [t.mock.method(console, "log", () => {}), t.mock.method(console, "warn", () => {})];
+  setLevel("debug");
+  t.after(() => setLevel("info"));
+  const { d } = discovery();
+  const p = d.synthesize(REALM);
+  const sip = new FakeSip();
+  d.attach(sip);
+  assert.ok(sip.onBindings, "attach() takes the bindings of every REGISTER's reply");
+  // A phone, and two devices. The client hands the bindings over once it has read the reply, and
+  // writes the reply to the log after that.
+  sip.census = [device("aabbccddee01", true), device("001ee0778899"), device("001ee077889a")];
+  sip.onBindings!(sip.census);
+  assert.doesNotMatch(
+    fitForLog('Contact: <sip:x@192.0.2.1>;+sip.instance="<urn:uuid:6f0b2b1c-0000-1000-8000-001ee0778899>"\r\nmac: 00:1e:e0:77:88:9a'),
+    /001ee077889[89a]|77:88:9a/i,
+  );
+  await d.introduce(sip, RESPONSE_URI); // no device answers: the census, its lines and a warning for two
+  assert.equal(p.outgoingUser, "00_1E_E0_77_88_99");
+  const written = logged.flatMap((m) => m.mock.calls.map((c) => String(c.arguments[0]))).join("\n");
+  assert.match(written, /REGISTER census: 3 other binding/);
+  assert.match(written, /multiple device bindings/);
+  assert.doesNotMatch(written, /77[_:]?88[_:]?9[9a]/i);
+});
+
+test("a station that rings while none is known is kept out of the log before the ring's line names it", (t) => {
+  const logged = t.mock.method(console, "log", () => {});
+  const { d } = discovery();
+  const p = d.synthesize(REALM);
+  const sip = new FakeSip();
+  d.listenRing(sip, () => undefined);
+  sip.ring(`<sip:00_1E_E0_55_66_77@${REALM}>;tag=1`);
+  assert.equal(p.outgoingUser, "00_1E_E0_55_66_77");
+  const written = logged.mock.calls.map((c) => String(c.arguments[0])).join("\n");
+  assert.match(written, /DOORBELL RING on the instance account/);
+  assert.doesNotMatch(written, /55[_:]?66[_:]?77/i);
 });
 
 test("introduce(): a request that cannot be sent, and a census without a device: no station yet, and nothing thrown", async () => {

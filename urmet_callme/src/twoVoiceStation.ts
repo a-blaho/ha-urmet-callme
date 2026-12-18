@@ -79,7 +79,15 @@ interface Waiter {
   resolve: () => void;
   reject: (e: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+  /** Given up on (no answer in its time), and kept in its place: the helper answers every press and
+   *  switch in its turn, and that answer, when it comes, must not be taken for the next one's. */
+  gone?: boolean;
 }
+
+/** The presses and switches the helper keeps waiting (stationcore.h STATION_QUEUE). It answers one
+ *  that finds them all taken at once, ahead of the ones that wait, while the answers of a kind are
+ *  taken here in the order of the commands: so no more than this are sent to it. */
+const HELPER_QUEUE = 32;
 
 interface Helper {
   place: Place;
@@ -396,6 +404,13 @@ export class TwoVoiceStation implements CameraService {
         const w = q.shift();
         if (!w) continue;
         clearTimeout(w.timer);
+        if (w.gone) {
+          // The answer to one given up on. The helper gives a press up before this side does
+          // (press_wait_ms), so a tone that went out after all is a fault, and the log says so.
+          if (ev.ok && ev.digit !== "N")
+            log.warn(`2Voice ${h.place.name}: a press given up on went out after all, late (RESULT ${ev.digit} ok)`);
+          continue;
+        }
         // A failure in the helper's own words (the station ended the call, the station is ringing...).
         if (ev.ok) w.resolve();
         else if (ev.digit === "N") w.reject(new Error(`the switch did not go out${ev.why ? ` (${ev.why})` : ""}`));
@@ -418,16 +433,16 @@ export class TwoVoiceStation implements CameraService {
 
   /** Write a command and wait for its reply line (queued in `queue`), rejecting after `timeoutMs`. */
   private command(h: Helper, queue: Waiter[], cmd: string, timeoutMs: number): Promise<void> {
+    // Those given up on count: they wait in the helper until it answers them.
+    if (h.tones.length + h.switches.length >= HELPER_QUEUE)
+      return Promise.reject(new Error("too many presses and switches are waiting already"));
     return new Promise<void>((resolve, reject) => {
       const entry: Waiter = {
         resolve,
         reject,
         timer: setTimeout(() => {
-          const i = queue.indexOf(entry);
-          if (i >= 0) {
-            queue.splice(i, 1);
-            reject(new Error("no reply from the station helper in time"));
-          }
+          entry.gone = true; // in its place still, until the helper's answer for it comes
+          reject(new Error("no reply from the station helper in time"));
         }, timeoutMs),
       };
       queue.push(entry);

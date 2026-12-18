@@ -148,6 +148,9 @@ export class CallMe {
     this.responseUri = `sip:${this.instance.username}@${this.realm}`;
     this.sip?.close();
     this.sip = this.newSipClient(this.realm, this.instance.username, this.instance.password);
+    // Attached before the registration: the reply to it lists the account's bindings, among them a
+    // station the discovery keeps out of the log before that reply is written there (onBindings).
+    this.stations.attach(this.sip);
     try {
       await this.sip.connect();
       const st = await this.sip.register();
@@ -157,7 +160,6 @@ export class CallMe {
       throw e;
     }
     log.info(`SIP registered as ${this.instance.username} (200 OK)`);
-    this.stations.attach(this.sip);
   }
 
   /** One maintenance pass over the session's own connection; the maintenance tick calls it, and so
