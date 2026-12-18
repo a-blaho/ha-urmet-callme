@@ -13,6 +13,10 @@
 //     sometimes a `name` or a `dst` beside it. go2rtc then connected wherever it was told, even to a
 //     service on this machine's loopback (an RTSP DESCRIBE, an HTTP POST). With `name` it replaced a
 //     stream's source, and with `dst` it took media from the caller INTO a stream.
+//   - A plain offer (POST /api/webrtc) whose media only go to go2rtc made the caller a source of the
+//     stream it named, `src` or not (ExchangeSDP decides from the offer): video of anyone's choosing
+//     as the entrance's, for a viewer whose call did not come. The card and the pages signal over
+//     /api/ws, where `src` makes the caller a viewer and nothing else, so that path is not passed.
 // So a request goes on only in the shape the card and the pages give it: one of their paths, with
 // the method that path is for, and a query that names one of the add-on's streams (`src`, once) and
 // says nothing else, except what a player tells about itself. Everything else gets a 403 here and
@@ -38,9 +42,6 @@ export const GO2RTC_API_SOCKET = "/tmp/go2rtc-api.sock";
 /** A stream of the add-on's own, as go2rtc.ts names them. */
 export const OWN_STREAM = /^urmet_cam_(?:0|[1-9]\d{0,3})$/;
 
-/** The largest body passed on: a WebRTC offer, some kilobytes. */
-export const MAX_BODY = 256 * 1024;
-
 // go2rtc's static pages (index.html, stream.html, video-rtc.js, ...): one name, one extension.
 const PAGE = /^\/(?:[A-Za-z0-9_-]+\.[A-Za-z0-9]{1,8})?$/;
 // The characters a query of the card or of the pages is made of. Percent-escapes only when they are
@@ -63,7 +64,7 @@ type Rule = {
 const READ = ["GET", "HEAD"];
 // The paths go2rtc.ts lets go2rtc register (its allow_paths), and how they are used: "/api" is the
 // version line of the pages, "/api/streams" the list (and a stream's details, or a probe of it), "/api/ws"
-// the signalling of the card and the pages, "/api/webrtc" a plain offer, "/api/frame.jpeg" a still.
+// the signalling of the card and the pages, "/api/frame.jpeg" a still. None of them is sent a body.
 const RULES: Readonly<Record<string, Rule>> = {
   "/api": { methods: READ, websocket: false, query: "none" },
   "/api/streams": {
@@ -73,7 +74,6 @@ const RULES: Readonly<Record<string, Rule>> = {
     also: { video: CODECS, audio: CODECS, microphone: CODECS },
   },
   "/api/ws": { methods: ["GET"], websocket: true, query: "stream", also: { media: MEDIA } },
-  "/api/webrtc": { methods: ["POST"], websocket: false, query: "stream" },
   "/api/frame.jpeg": { methods: READ, websocket: false, query: "stream" },
 };
 
@@ -101,11 +101,6 @@ export function refusal(
   }
   if (websocket !== rule.websocket) return websocket ? "a WebSocket is served on /api/ws only" : "/api/ws is a WebSocket";
   if (!rule.methods.includes(method)) return "not a method this path takes";
-  if (method === "POST") {
-    const length = req.headers["content-length"];
-    if (req.headers["transfer-encoding"] || !length || !/^\d{1,9}$/.test(length) || Number(length) > MAX_BODY)
-      return "a body without its length, or longer than an offer";
-  }
   const params = new URLSearchParams(query);
   if (rule.query === "none") return query ? "a query this path does not take" : undefined;
   if (rule.query === "stream-or-none" && !query) return undefined;

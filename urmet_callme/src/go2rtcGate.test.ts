@@ -5,13 +5,12 @@ import { createServer, request, Server } from "node:http";
 import { AddressInfo, connect, createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { gateServer, MAX_BODY, OWN_STREAM, refusal, startGate } from "./go2rtcGate.js";
+import { gateServer, OWN_STREAM, refusal, startGate } from "./go2rtcGate.js";
 
 const ask = (method: string, url: string, headers: Record<string, string> = {}, websocket = false) =>
   refusal({ method, url, headers }, websocket);
 
 test("what the card and go2rtc's stream pages ask goes on to go2rtc", () => {
-  const offer = { "content-length": "4200" };
   const passed: Array<[string, string, Record<string, string>?, boolean?]> = [
     // go2rtc's pages, with what they carry in their own query
     ["GET", "/"],
@@ -30,8 +29,6 @@ test("what the card and go2rtc's stream pages ask goes on to go2rtc", () => {
     // the card's signalling, and the pages' (webrtc.html passes its own query on)
     ["GET", "/api/ws?src=urmet_cam_0", {}, true],
     ["GET", "/api/ws?src=urmet_cam_0&media=video%20audio", {}, true],
-    // a plain offer
-    ["POST", "/api/webrtc?src=urmet_cam_0", offer],
   ];
   for (const [method, url, headers, ws] of passed) assert.equal(ask(method, url, headers, ws), undefined, `${method} ${url}`);
 });
@@ -127,14 +124,17 @@ test("a request is read the way go2rtc would read it, or refused", () => {
   for (const [method, url, ws] of refused) assert.ok(ask(method, url, {}, ws), `${method} ${url} ${ws ? "(WebSocket)" : ""}`);
 });
 
-test("an offer's body has its length, and no more than an offer needs", () => {
-  const url = "/api/webrtc?src=urmet_cam_0";
-  assert.equal(ask("POST", url, { "content-length": String(MAX_BODY) }), undefined);
-  assert.ok(ask("POST", url, { "content-length": String(MAX_BODY + 1) }));
-  assert.ok(ask("POST", url, {}), "no length");
-  assert.ok(ask("POST", url, { "transfer-encoding": "chunked" }), "chunked");
-  assert.ok(ask("POST", url, { "content-length": "10", "transfer-encoding": "chunked" }));
-  assert.ok(ask("POST", url, { "content-length": "-1" }));
+test("no plain offer goes on: go2rtc made one that only sends a source of the stream (measured on 1.9.14)", () => {
+  // ExchangeSDP: an offer whose video only goes to go2rtc adds its sender to the stream's producers,
+  // whatever `src` says; posted as SDP, as JSON or as a form alike. The card and the pages use /api/ws.
+  for (const type of ["application/sdp", "application/json", "text/plain", "application/x-www-form-urlencoded"])
+    assert.equal(
+      ask("POST", "/api/webrtc?src=urmet_cam_0", { "content-type": type, "content-length": "900" }),
+      "not a path of go2rtc's pages or of the card",
+      type,
+    );
+  assert.ok(ask("OPTIONS", "/api/webrtc?src=urmet_cam_0"));
+  assert.ok(ask("DELETE", "/api/webrtc?id=1"));
 });
 
 test("the add-on's own streams are the ones go2rtc.ts names", () => {
@@ -227,8 +227,8 @@ test("the API port passes on what may go on, as it came, and keeps the rest from
     status: 200,
     body: "go2rtc answers /api/streams for homeassistant.local:1984",
   });
-  const offer = "v=0 an offer";
-  assert.equal((await send(port, "POST", "/api/webrtc?src=urmet_cam_0", offer)).status, 200);
+  const offer = "v=0 an offer that only sends";
+  assert.equal((await send(port, "POST", "/api/webrtc?src=urmet_cam_0", offer)).status, 403);
   const ws = await upgrade(port, "/api/ws?src=urmet_cam_0", "ping");
   assert.match(ws, /^HTTP\/1\.1 101 /);
   assert.ok(ws.endsWith("\r\n\r\nping"), "the WebSocket is go2rtc's, both ways");
@@ -244,7 +244,6 @@ test("the API port passes on what may go on, as it came, and keeps the rest from
   // go2rtc decides about the Origin of a WebSocket as before: it gets the request's own headers.
   assert.deepEqual(go2rtc.asked, [
     "GET /api/streams",
-    `POST /api/webrtc?src=urmet_cam_0 [${offer}]`,
     "UPGRADE /api/ws?src=urmet_cam_0 origin=http://homeassistant.local:8123",
   ]);
 });

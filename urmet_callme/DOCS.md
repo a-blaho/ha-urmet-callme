@@ -61,6 +61,14 @@ after 5, 10, 20 and 40 seconds, then once a minute, for as long as it takes. The
 `cannot start yet (attempt …): …; trying again in … s` line for every attempt, and **Open Web UI**
 shows the latest reason until the add-on is connected. The entities stay unavailable until then.
 
+With several places, the add-on starts once it has something to show: the entrances of one Ipercom
+place (a list without any counts), or any 2Voice place, which needs none. An Ipercom place that does
+not answer then is asked again after 30 seconds, 1, 2 and 5 minutes, and then every 10 minutes,
+until it answers (the log says so at start: `… the add-on starts without its entrances, and asks for
+them again until the place answers`). Its door and gate buttons, its doorbells and its activations
+appear when it does, without a restart. Its cameras come at the next start of the add-on: a camera's
+stream number is its place in the list the start makes, and the streams you use keep theirs.
+
 When the cloud refuses the login, the add-on does not try again, because it would only send the
 same login over and over. The log and the **Open Web UI** page say which it is and what to do:
 
@@ -107,7 +115,9 @@ the same mark, at start and every time it reconnects to Urmet, and treats the pl
 
 The log names such a place at start (`… the cloud lists it as one that only receives calls`). The
 start does not depend on such a place: if its intercom does not answer, the add-on gives up on it
-after the usual wait (about 15 seconds) and starts without its entrances, and its doorbell works.
+after the usual wait (about 15 seconds) and starts without its entrances, and does not ask again. A
+2Voice place's doorbell works all the same; an Ipercom place's doorbells come with its entrances,
+so it has none until its intercom answers at a start of the add-on.
 The mark is Urmet's and says how the device was installed; the add-on does not set it and cannot
 change it. If it is not what you expect, Urmet's customer service is the place to ask.
 
@@ -215,13 +225,14 @@ Playback. The card then keeps streaming when it is scrolled out of view, so give
 without a password (the WebRTC card cannot send one). go2rtc itself is not on it: its API answers
 the add-on alone, and the port is the add-on's own, which passes on only what the card and go2rtc's
 stream pages ask for, and only for the add-on's streams (`urmet_cam_<n>`). Through it nobody can
-change, add or remove a stream or make go2rtc fetch anything; the config editor, log, restart and
-exit endpoints are not there, and the only programs go2rtc is allowed to run are the add-on's own
-stream script and, with `two_way_audio`, its microphone script. Anyone on your LAN can still
-*watch* the cameras through that port, exactly as they could through the card, so keep the add-on
-on a trusted network. The API port is not something to forward from the internet. The RTSP port
-(`8554`) answers the host itself only: something that runs on the Home Assistant host can take a
-camera at `rtsp://127.0.0.1:8554/urmet_cam_<n>`, nothing on another machine can.
+change, add or remove a stream, put a picture of their own into one or make go2rtc fetch anything;
+the config editor, log, restart and exit endpoints are not there, and the only programs go2rtc is
+allowed to run are the add-on's own stream script and, with `two_way_audio`, its microphone script.
+Anyone on your LAN can still *watch* the cameras through that port, exactly as they could through
+the card, so keep the add-on on a trusted network. The API port is not something to forward from the
+internet. The RTSP port (`8554`) answers the host itself only: something that runs on the Home
+Assistant host can take a camera at `rtsp://127.0.0.1:8554/urmet_cam_<n>`, nothing on another
+machine can.
 The **Open Web UI** page has a port of its own (`8098`), and that one answers Home Assistant
 only: opened directly, it says so and shows nothing.
 With `two_way_audio` on, a stream can also carry a microphone. The entrance panel hears it only
@@ -528,11 +539,14 @@ data:
 
 **One at a time.** An announcement sent while another one plays, or waits to, waits its turn:
 announcements to the same 2Voice place, or to any camera of your Ipercom system (they share the one
-camera call), play one after another, each to its end, in the order they were sent. One that fails
-lets the next one go: at once when its audio cannot be had (an address that is gone), and as soon as
-its call is known not to come, which a 2Voice station does not say: there the next one waits up to
-50 s. Up to five can wait; one sent while five are waiting is dropped, and the log says so
-(`dropped, 5 announcements are waiting their turn already`).
+camera call), play one after another, each to its end, in the order they were sent. Each one's
+audio is fetched (or its text spoken) when its turn comes, before the intercom is called for it, so
+one whose audio cannot be had (an address that is gone) calls nobody: it does not answer a visitor
+who is ringing, nor take a camera from whoever watches it. One that fails lets the next one go: at
+once when its audio cannot be had, and as soon as its call is known not to come, which a 2Voice
+station does not say: there the next one waits up to 50 s. Up to five can wait; one sent while five
+are waiting is dropped, and the log says so (`dropped, 5 announcements are waiting their turn
+already`).
 
 **On 2Voice:** when nobody is watching the camera, the add-on places the same silent call the door
 button uses, sends the station the "open audio" tone (`4`, as the app does before you talk;

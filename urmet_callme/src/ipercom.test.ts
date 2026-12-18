@@ -353,6 +353,29 @@ test("a place's answer to a camera request is read as the app reads it", () => {
   assert.equal(placeAnswer("cancel_call_req", { type: "call_device_resp", result: 0 }).outcome, "refused");
 });
 
+test("a reply whose type or result is an object or a list is a refusal, and never a throw (one ended the add-on)", async () => {
+  const read = (reply: unknown) => placeAnswer("call_device_req", reply);
+  // JSON, and String() and a template literal throw on it: toString is no function, valueOf gives
+  // the object back.
+  const odd = JSON.parse('{"toString": null}');
+  assert.deepEqual(read({ type: odd, result: 0 }), { outcome: "refused", code: -1, why: "an answer of another kind ({…})" });
+  assert.deepEqual(read({ type: ["call_device_resp"], result: 0 }), {
+    outcome: "refused",
+    code: -1,
+    why: "an answer of another kind ([…])",
+  });
+  assert.deepEqual(read({ type: "call_device_resp", result: odd }), { outcome: "refused", code: NaN, why: "result {…}" });
+  assert.deepEqual(read({ type: "call_device_resp", result: [4] }), { outcome: "refused", code: NaN, why: "result […]" });
+  assert.deepEqual(read({ type: "call_device_resp", result: null }), { outcome: "refused", code: 0, why: "result null" });
+
+  // Through a camera request, whose answer is read where nothing waits for a rejection.
+  let reply!: (r: unknown) => void;
+  const { g } = gatewayOn(() => ({ status: 202, later: new Promise((r) => (reply = r)) }));
+  const { answer } = await g.callDevice(CAMERA, place("1060"));
+  reply(JSON.parse('{"type": "call_device_resp", "result": {"toString": null, "valueOf": null}}'));
+  assert.deepEqual(await answer, { outcome: "refused", code: NaN, why: "result {…}" });
+});
+
 test("a camera request is done when it is delivered, and its answer is read when it comes", async () => {
   let reply!: (r: unknown) => void;
   const { g } = gatewayOn(() => ({ status: 202, later: new Promise((r) => (reply = r)) }));

@@ -313,6 +313,23 @@ export class MqttBridge {
     const prefix = this.prefix;
     const del = (topic: string) =>
       this.client.publish(topic, "", { retain: true });
+    this.clearStaleDoors(doors);
+    for (const place of this.callme.places) {
+      const uid = sanitize(`urmet_${place.id}_missed_calls`);
+      del(`${prefix}/sensor/${uid}/config`); // old missed-calls sensor
+      del(`${prefix}/event/${uid}/config`); // removed missed-calls event
+      del(`urmet/callme/${uid}/state`);
+      del(`urmet/callme/${uid}/state/attr`);
+      del(`urmet/callme/${uid}/event`);
+    }
+  }
+
+  /** The entrances' part of clearStaleDiscovery: what older builds published for each relay and
+   *  doorbell. */
+  private clearStaleDoors(doors: Door[]) {
+    const prefix = this.prefix;
+    const del = (topic: string) =>
+      this.client.publish(topic, "", { retain: true });
     for (const d of doors) {
       for (const type of ["door", "gate"]) {
         const uid = sanitize(`urmet_${d.placeId}_${d.doorId}_${type}`);
@@ -323,14 +340,6 @@ export class MqttBridge {
       del(`${prefix}/binary_sensor/${uid}/config`);
       del(`urmet/callme/${uid}/state`);
       del(`urmet/callme/${uid}/state/attr`);
-    }
-    for (const place of this.callme.places) {
-      const uid = sanitize(`urmet_${place.id}_missed_calls`);
-      del(`${prefix}/sensor/${uid}/config`); // old missed-calls sensor
-      del(`${prefix}/event/${uid}/config`); // removed missed-calls event
-      del(`urmet/callme/${uid}/state`);
-      del(`urmet/callme/${uid}/state/attr`);
-      del(`urmet/callme/${uid}/event`);
     }
   }
 
@@ -466,6 +475,22 @@ export class MqttBridge {
         );
       }
     }
+  }
+
+  /** The entrances of a place that answered only after the start (startup.ts lateEntrances): their
+   *  buttons and doorbells, published as the start publishes them, so with the ids they would have
+   *  had then, and nothing removed. A ring at the place finds its doorbell from then on. A list that
+   *  comes once the bridge has been stopped (a shutdown, a refused login) publishes nothing. */
+  publishEntrances(doors: Door[]) {
+    if (this.stopped || !this.client) return;
+    const [relays, doorbells] = [this.counts.relays, this.doorbells.length];
+    this.clearStaleDoors(doors);
+    this.publishDoors(doors);
+    this.publishDoorbells(doors);
+    log.info(
+      `published ${this.counts.relays - relays} IPERCOM button entities and ` +
+        `${this.doorbells.length - doorbells} doorbell(s) of entrances read after the start`,
+    );
   }
 
   /** One `button` per activation a place lists (the app's activations: a staircase light, a second

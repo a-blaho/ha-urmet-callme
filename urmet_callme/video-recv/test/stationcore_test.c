@@ -349,6 +349,21 @@ TEST(press_waits_too_long) {
   const char *gate = strstr(R.did, "RESULT 2 fail"), *door = strstr(R.did, "RESULT 1 fail");
   CHECK(gate && door && gate < door, "the gate's press first, then the door's");
 
+  /* a press whose time is up is given up by whatever finds it first: a command, which comes in the
+   * round before the tick, would have sent it (a round can be long: the media library holds the
+   * loop) */
+  rig(&R, &CFG);
+  camera_live(&R);
+  run(&R, CFG.switch_gap_ms);
+  cmd(&R, 'N');
+  cmd(&R, '1');
+  CHECK(R.S.queued == 1 && R.S.queue[0] == '1', "the press is next, held by the pause after the '3'");
+  forget(&R);
+  R.now += CFG.press_wait_ms; /* no tick meanwhile */
+  cmd(&R, '2');
+  TOOK(&R, "RESULT 1 fail (it waited too long for its turn)|tone 2|RESULT 2 ok", "the door's press is given up, the gate's goes");
+  CHECK(R.S.presses == 0 && R.S.queued == 0, "nothing is left");
+
   /* a press dropped with its call leaves no time behind: the next one waits on its own clock */
   rig(&R, &CFG);
   cmd(&R, '1');

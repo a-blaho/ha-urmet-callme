@@ -16,7 +16,8 @@ test("go2rtcConfig keeps the LAN hardening keys", () => {
   assert.ok(!cfg.includes(":1984"), "go2rtc serves no API port of its own");
   // RTSP: for the helpers on this machine, nobody on the LAN publishes into a stream
   assert.match(cfg, /^rtsp: \{ listen: "127\.0\.0\.1:8554" \}$/m);
-  for (const bad of ["/api/config", "/api/log", "/api/restart", "/api/exit"])
+  // (/api/webrtc: an offer that only sends made its sender a source of the stream it named)
+  for (const bad of ["/api/config", "/api/log", "/api/restart", "/api/exit", "/api/webrtc"])
     assert.ok(!cfg.includes(bad), `${bad} must not be registered`);
   // exec may run only the stream script
   assert.match(cfg, new RegExp(`^exec: \\{ allow_paths: \\["${STREAM_SCRIPT}"\\] \\}$`, "m"));

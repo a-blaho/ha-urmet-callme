@@ -139,15 +139,18 @@ test("a spoken clip is fetched with the add-on's token and handed to ffmpeg, who
   assert.ok(lines.some((l) => /done: 1\.0s of audio \(172000 B/.test(l)));
 });
 
-test("a clip that cannot be fetched fails the announcement before ffmpeg is started", async (t) => {
+test("a spoken clip that cannot be fetched fails the announcement before a call is asked for", async (t) => {
   const lines = quietLog(t);
   const ha = await homeAssistant(t, 404);
   let ran = 0;
+  let calls = 0;
   const announcer = new Announcer({ ttsEngine: "tts.piper", maxSeconds: 30 }, { base: ha.base, token: TOKEN }, () => {
     ran++;
     throw new Error("not reached");
   });
-  assert.equal(await announcer.announce({ name: "Entrance", fifo: "/nonexistent/talk.pcm", start: () => true }, "Hello"), false);
+  const target = { name: "Entrance", fifo: "/nonexistent/talk.pcm", start: () => (calls++, true) };
+  assert.equal(await announcer.announce(target, "Hello"), false);
+  assert.equal(calls, 0, "no call: a ring stays the visitor's, a camera its viewer's");
   assert.equal(ran, 0);
   assert.ok(lines.some((l) => /ERROR \[announce\] #1 \+\d+\.\ds FAILED: TTS clip: GET \/api\/tts_proxy\/x\.mp3: HTTP 404 gone$/.test(l)), lines.join("\n"));
 });
@@ -209,9 +212,10 @@ test("an audio URL in a message is fetched by the add-on, and handed to ffmpeg l
   assert.ok(lines.some((l) => l.includes('"http://homeassistant.local:8123/local/chime.mp3?…"')), lines.join("\n"));
 });
 
-test("an audio URL that cannot be fetched fails the announcement before ffmpeg is started", async (t) => {
+test("an audio URL that cannot be fetched fails the announcement before a call is asked for", async (t) => {
   const lines = quietLog(t);
   let ran = 0;
+  let calls = 0;
   const announcer = new Announcer(
     { maxSeconds: 20 },
     NO_HA,
@@ -224,7 +228,9 @@ test("an audio URL that cannot be fetched fails the announcement before ffmpeg i
       throw new Error("HTTP 404");
     },
   );
-  assert.equal(await announcer.announce({ name: "Entrance", fifo: "/tmp/f.pcm", start: () => true }, "https://example.org/gone.mp3"), false);
+  const target = { name: "Entrance", fifo: "/tmp/f.pcm", start: () => (calls++, true) };
+  assert.equal(await announcer.announce(target, "https://example.org/gone.mp3"), false);
+  assert.equal(calls, 0, "no call: a ring stays the visitor's, a camera its viewer's");
   assert.equal(ran, 0);
   assert.ok(lines.some((l) => /#1 \+\d+\.\ds FAILED: audio URL: HTTP 404$/.test(l)), lines.join("\n"));
 });
@@ -265,18 +271,20 @@ const WRITES_UNTIL_TOLD = `process.on("SIGUSR2", () => process.stdout.write("tot
 /** ffmpeg handed a file that is no audio: it says so, and ends before any call. */
 const SOURCE_GONE = 'process.stderr.write("pipe:0: Invalid data found when processing input\\n"); process.exit(1)';
 
-test("a call that is over before the clip is ready: nothing is written", async (t) => {
+test("a clip is fetched at its turn, not while it waits: what waits in line holds none", async (t) => {
   const lines = quietLog(t);
-  let ran = 0;
-  const announcer = new Announcer({ maxSeconds: 20 }, NO_HA, () => {
-    ran++;
-    throw new Error("not reached");
-  }, LIMITS, FETCHED);
-  const call = callThatEnds();
-  call.end(); // the place refused it while the clip was on its way
-  assert.equal(await announcer.announce(call.target, "https://example.org/chime.mp3"), false);
-  assert.equal(ran, 0);
-  assert.ok(lines.some((l) => /#1 \+\d+\.\ds FAILED: the call for Entrance was over before the clip was ready$/.test(l)), lines.join("\n"));
+  const { run } = standIns(t, WRITES_AT_ONCE);
+  const fetched: string[] = [];
+  const announcer = new Announcer({ maxSeconds: 20 }, NO_HA, run, LIMITS, async (url) => (fetched.push(url), AUDIO));
+  const { target, ends } = callsThatEnd(t);
+  const first = announcer.announce(target, "https://example.org/one.mp3");
+  const second = announcer.announce(target, "https://example.org/two.mp3");
+  assert.equal(await first, true, lines.join("\n"));
+  await turn();
+  assert.deepEqual(fetched, ["https://example.org/one.mp3"], "the second one's file is not fetched while it waits");
+  ends[0](); // the first one is over on its call: the second one's turn
+  assert.equal(await second, true, lines.join("\n"));
+  assert.deepEqual(fetched, ["https://example.org/one.mp3", "https://example.org/two.mp3"]);
 });
 
 test("a clip that no call has taken when its call is over is stopped for good, not left for the next call", { timeout: 10000 }, async (t) => {
@@ -584,7 +592,7 @@ test("the line goes on, after a while, past a target that never says its time on
   );
 });
 
-test("a spoken announcement keeps its place in line while its clip is rendered", async (t) => {
+test("a spoken announcement is rendered at its turn: it keeps its place, however long the one before takes", async (t) => {
   const lines = quietLog(t);
   // Home Assistant renders the first message slower than the second.
   const server = createServer(async (req, res) => {
@@ -605,8 +613,8 @@ test("a spoken announcement keeps its place in line while its clip is rendered",
   const target = { name: "Entrance", fifo: "/tmp/f.pcm", start: () => true };
   assert.deepEqual(await Promise.all([announcer.announce(target, "slow"), announcer.announce(target, "fast")]), [true, true], lines.join("\n"));
   const order = (what: RegExp) => lines.filter((l) => what.test(l)).map((l) => /#(\d+)/.exec(l)?.[1]);
-  assert.deepEqual(order(/TTS rendered/), ["2", "1"], "the second one's clip was ready first");
-  assert.deepEqual(order(/asked the helper for a call/), ["1", "2"], "and it still went second");
+  assert.deepEqual(order(/TTS rendered/), ["1", "2"], "the second one is rendered once the first one is over");
+  assert.deepEqual(order(/asked the helper for a call/), ["1", "2"]);
 });
 
 test(`at most ${MAX_WAITING} announcements wait behind the one playing; one more is dropped`, async (t) => {

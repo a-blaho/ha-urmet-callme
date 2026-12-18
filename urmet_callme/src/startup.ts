@@ -8,11 +8,16 @@
 //
 // One thing ends it: the cloud refusing the login (LoginRefusedError). Only the user can change
 // that, and a password that is wrong must not be sent again and again.
+//
+// A place that does not answer is no reason to stay down when the add-on has something to start
+// without it (ipercomEntrances); it is asked again once the add-on runs (lateEntrances).
+import { setTimeout as sleep } from "node:timers/promises";
 import type { CallMe } from "./callme.js";
 import { LoginRefusedError, type LoginRefusal } from "./cloud.js";
 import type { Activation, Door } from "./ipercom.js";
 import { logger } from "./logger.js";
-import { offersActivations, twoVoiceDoorRequests, twoVoiceGroupOf } from "./place.js";
+import { offersActivations, type Place, twoVoiceDoorRequests, twoVoiceGroupOf } from "./place.js";
+import { reasonOf } from "./util.js";
 
 const log = logger("main"); // the start is main()'s: its lines read the same from here
 
@@ -51,40 +56,128 @@ export async function firstConnect<T>(
  *  then the entrances of its Ipercom places. */
 export async function sessionAndEntrances(
   callme: Pick<CallMe, "maintain" | "places" | "listDoors">,
-): Promise<Door[]> {
+): Promise<IpercomEntrances> {
   await callme.maintain();
   return ipercomEntrances(callme);
 }
 
+/** What the start read of the Ipercom places: their entrances, and the places it went on without
+ *  (they did not answer; lateEntrances asks them again). */
+export interface IpercomEntrances {
+  doors: Door[];
+  missed: Place[];
+}
+
+/** The line that says what a place's entrances are. */
+const discovered = (place: Place, found: Door[], when = ""): string =>
+  `discovered ${found.length} IPERCOM entrance(s) on place ${place.id} (${place.name})${when}: ` +
+  found.map((d) => `${d.doorId}:${d.name}(door=${d.hasDoor},gate=${d.hasGate})`).join(", ");
+
 /** The entrances of EVERY Ipercom place (an account can hold several: two apartments, a second
  *  building). Each place resolves its own gateway; one that cannot be reached is logged and skipped,
- *  so the others still get their doors. If none of them answers, the attempt has failed (thrown):
- *  an add-on that went on without a single door would look started and do nothing. A place that
- *  only receives calls is asked like the others, but its silence does not fail the attempt: the
- *  app never asks it anything, its gateway may not answer, and the one thing it does, ring, needs
- *  no list. */
-export async function ipercomEntrances(callme: Pick<CallMe, "places" | "listDoors">): Promise<Door[]> {
+ *  so the others still get their doors, and is named in `missed` (its own are asked for again once
+ *  the add-on runs: lateEntrances). The attempt has
+ *  failed (thrown) only when the add-on would have nothing to start without these lists: no Ipercom
+ *  place answered, and the account has no 2Voice place, which needs none. An add-on that went on
+ *  then would look started and do nothing. A list with no entrance in it is an answer all the same.
+ *  A place that only receives calls is asked like the others, but its silence does not fail the
+ *  attempt, and it is not asked again (it is not in `missed`): the app never asks it anything, and
+ *  its gateway may not answer. Its ring needs no list; its doorbell entity does (the doorbells are
+ *  the entrances'), so without an answer it has none until a start it answers at. */
+export async function ipercomEntrances(callme: Pick<CallMe, "places" | "listDoors">): Promise<IpercomEntrances> {
   const places = callme.places.filter((p) => p.family === "ipercom");
   const doors: Door[] = [];
+  const missed: Place[] = [];
   let lastError: Error | undefined;
+  let answered = false;
   for (const place of places) {
     try {
       const found = await callme.listDoors(place.id);
+      answered = true;
       doors.push(...found);
-      log.info(
-        `discovered ${found.length} IPERCOM entrance(s) on place ${place.id} (${place.name}): ` +
-          found.map((d) => `${d.doorId}:${d.name}(door=${d.hasDoor},gate=${d.hasGate})`).join(", "),
-      );
+      log.info(discovered(place, found));
     } catch (e) {
       log.error(
         `place ${place.id} (${place.name}): entrance discovery failed: ${(e as Error).message}` +
           (place.receivesOnly ? "; it only receives calls, so the start goes on without it" : ""),
       );
-      if (!place.receivesOnly) lastError = e as Error;
+      if (!place.receivesOnly) {
+        lastError = e as Error;
+        missed.push(place);
+      }
     }
   }
-  if (!doors.length && lastError) throw lastError;
-  return doors;
+  if (lastError && !answered && !callme.places.some((p) => p.family === "twovoice")) throw lastError;
+  for (const place of missed)
+    log.warn(
+      `place ${place.id} (${place.name}): the add-on starts without its entrances, and asks for them ` +
+        "again until the place answers",
+    );
+  return { doors, missed };
+}
+
+/** Seconds to wait before a place that missed the start is asked again (lateEntrances), after the
+ *  first, second, ... round; the last one goes on repeating. Soon at first, for a gateway that was
+ *  only slower than the add-on to come back (a power cut), then every ten minutes: a gateway that is
+ *  gone for good is not asked every minute for as long as the add-on runs. */
+export const ASK_AGAIN_AFTER_S = [30, 60, 120, 300, 600];
+
+const pause = (ms: number, signal: AbortSignal): Promise<void> =>
+  sleep(ms, undefined, { signal }).catch(() => {}); // ended by the signal: what follows sees it
+
+/** The Ipercom places the start went on without (IpercomEntrances.missed), asked for their
+ *  entrances again until each one answers: one place after the other, in rounds with a growing
+ *  pause before each (ASK_AGAIN_AFTER_S). The app asks a place for its entrances whenever the place
+ *  is opened, so a gateway that was silent once is asked again by the next person who looks; the
+ *  add-on has nobody to look, and asks by itself, as it connects by itself (firstConnect). A list is
+ *  only read, so asking again cannot open anything.
+ *
+ *  `found` is handed what a place gave: its entrances, and its activations where the app offers them
+ *  and the start could not tell yet (the software version comes with the gateway's lookup, which
+ *  had failed; placeActivations, which ran before this, asked every place whose version was known).
+ *  A place the cloud no longer lists is given up. The asking ends when every place has answered,
+ *  or at `signal` (a stop, a refused login): from then on nothing is asked and nothing handed over.
+ *  Its cameras are not asked for: a stream's number is its place in the list the start made. */
+export async function lateEntrances(
+  callme: Pick<CallMe, "places" | "listDoors" | "listActivations">,
+  missed: Place[],
+  found: (doors: Door[], activations: Activation[]) => void,
+  signal: AbortSignal,
+  wait: (ms: number, signal: AbortSignal) => Promise<void> = pause,
+): Promise<void> {
+  let waiting = missed.map((place) => ({ id: place.id, name: place.name, activationsAsked: offersActivations(place) }));
+  for (let round = 1; waiting.length; round++) {
+    await wait(ASK_AGAIN_AFTER_S[Math.min(round, ASK_AGAIN_AFTER_S.length) - 1] * 1000, signal);
+    const next = ASK_AGAIN_AFTER_S[Math.min(round + 1, ASK_AGAIN_AFTER_S.length) - 1];
+    const still: typeof waiting = [];
+    for (const w of waiting) {
+      if (signal.aborted) return;
+      const place = callme.places.find((p) => p.id === w.id); // (a reconnect can replace the places)
+      if (!place) {
+        log.info(`place ${w.id} (${w.name}) is no longer on the account: its entrances are not asked for any more`);
+        continue;
+      }
+      let doors: Door[];
+      try {
+        doors = await callme.listDoors(place.id);
+      } catch (e) {
+        log.debug(
+          `place ${place.id} (${place.name}): its entrances still cannot be read (${reasonOf(e)}); ` +
+            `asking again in ${next} s`,
+        );
+        still.push(w);
+        continue;
+      }
+      if (signal.aborted) return;
+      log.info(discovered(place, doors, ", which did not answer at the start"));
+      const activations = w.activationsAsked
+        ? []
+        : await placeActivations({ places: [place], listActivations: (id) => callme.listActivations(id) });
+      if (signal.aborted) return;
+      found(doors, activations);
+    }
+    waiting = still;
+  }
 }
 
 /** The entrances of the 2Voice places that are opened by message, the app's way: a 1760 station on

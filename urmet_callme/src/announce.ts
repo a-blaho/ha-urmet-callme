@@ -18,10 +18,14 @@
 // each to its end. The next one is started only once the one before is over: on Ipercom when the
 // camera service says so (TalkCall.over: recv's "TALK done", or its call is gone), on 2Voice once its
 // clip is all in the pipe (the station tells no end; the next clip follows it there), and at once when
-// no call took the one before (it failed: nothing of it is on a call to wait for). Its clip is
-// rendered meanwhile, so that it is ready when its turn comes. A newer one never replaces one in line
-// (it used to: of a quick second and third message, only the first and the last were heard). Every
-// wait of the line has an end (LIMITS): what waits behind it is every later announcement of the helper.
+// no call took the one before (it failed: nothing of it is on a call to wait for). Its clip is got
+// (rendered, fetched) only when its turn comes, and before a call is asked for: what waits in line
+// holds no clip (up to MAX_CLIP_BYTES each), Home Assistant does not keep a rendered one for long
+// (300 s by default), and a clip that cannot be had leaves the panel as it was (a ring stays the
+// visitor's to answer; on Ipercom the camera stays with its viewer). A newer one never replaces one
+// in line (it used to: of a quick second and third message, only the first and the last were heard).
+// Every wait of the line has an end (LIMITS): what waits behind it is every later announcement of the
+// helper.
 //
 // A clip's writer is stopped with SIGKILL, never SIGTERM. ffmpeg on Linux installs its SIGTERM handler
 // with SA_RESTART, so one that waits in its open of the FIFO (no call has taken the clip) goes back to
@@ -337,6 +341,13 @@ interface Line {
   end: Promise<void>; // the last one is over: the turn of the next one asked for
 }
 
+/** A text Home Assistant rendered: how to fetch its clip, and what to log. */
+interface Rendered {
+  clip: () => Promise<Buffer>;
+  engine: string;
+  display: string;
+}
+
 /** An announcement's place in its helper's line. */
 interface Place {
   turn: Promise<void>; // those before it are over
@@ -395,25 +406,36 @@ export class Announcer {
     if (place.after) log.info(`#${id} waits its turn, after #${place.after}`);
     let held: Promise<unknown> | undefined; // what the line still waits for once this has returned
     try {
-      // 1. The source: the audio at a URL, or a TTS clip rendered by Home Assistant, on its way here
-      //    while this one waits its turn and the call is being set up.
-      let source: Promise<Buffer>;
+      // 1. Its turn: the announcements before it on this helper are over.
+      await place.turn;
+      if (this.stopping) return false;
+
+      // 2. Its clip, whole: the audio at its URL, or the text rendered by Home Assistant and fetched.
+      //    Now, and before any call is asked for (see the header).
+      let input: Buffer;
       if (src.kind === "url") {
-        source = this.fetch(src.value);
-        source.catch(() => {}); // awaited once the call is asked for; a failure before that is not unhandled
-      } else {
         try {
-          const r = await this.renderTts(src.value, id);
-          source = r.source;
-          log.info(`#${id} ${at()} TTS rendered by ${r.engine}: ${r.display}`);
+          input = await this.fetch(src.value);
+        } catch (e) {
+          log.error(`#${id} ${at()} FAILED: audio URL: ${reasonOf(e)}`);
+          return false;
+        }
+      } else {
+        let tts: Rendered;
+        try {
+          tts = await this.renderTts(src.value, id);
+          log.info(`#${id} ${at()} TTS rendered by ${tts.engine}: ${tts.display}`);
         } catch (e) {
           log.error(`#${id} ${at()} FAILED: TTS: ${(e as Error).message}`);
           return false;
         }
+        try {
+          input = await tts.clip();
+        } catch (e) {
+          log.error(`#${id} ${at()} FAILED: TTS clip: ${reasonOf(e)}`);
+          return false;
+        }
       }
-
-      // 2. Its turn: the announcements before it on this helper are over.
-      await place.turn;
       if (this.stopping) return false;
 
       // 3. A call to carry it: the helper places one, or rides the one it has (2Voice: the camera
@@ -431,24 +453,11 @@ export class Announcer {
         return false;
       }
       log.info(`#${id} ${at()} asked the helper for a call`);
-      // That call can be over before the clip is here: the place refused it, or it was hung up.
-      const call = ready === true ? undefined : ready;
-      let over = false;
-      void call?.over.then(() => (over = true));
-
-      // 4. Decode into the target's talk FIFO.
-      let input: Buffer;
-      try {
-        input = await source;
-      } catch (e) {
-        log.error(`#${id} ${at()} FAILED: ${src.kind === "url" ? "audio URL" : "TTS clip"}: ${reasonOf(e)}`);
-        return false;
-      }
-      if (over) {
-        log.error(`#${id} ${at()} FAILED: the call for ${name} was over before the clip was ready`);
-        return false;
-      }
       if (this.stopping) return false;
+
+      // 4. Decode into the target's talk FIFO. A call that is over before it takes the clip (the
+      //    place refused it, or it was hung up) gets its writer stopped (play).
+      const call = ready === true ? undefined : ready;
       const played = this.play(target.fifo, id, at, input, call);
       // The next one's turn: once this clip is all in the pipe and, where the target tells it, its
       // time on the call is over too (on Ipercom it plays out of the pipe for seconds after ffmpeg is
@@ -653,13 +662,13 @@ export class Announcer {
     });
   }
 
-  /** Render `text` with a Home Assistant TTS engine. Returns the clip, being fetched (from Home
+  /** Render `text` with a Home Assistant TTS engine. Returns how to fetch the clip it made (from Home
    *  Assistant's API the way this process reaches it, or, for a Home Assistant that names no path,
    *  from the URL it names, as an audio URL is), and what to log. */
   private async renderTts(
     text: string,
     id: number,
-  ): Promise<{ source: Promise<Buffer>; engine: string; display: string }> {
+  ): Promise<Rendered> {
     if (!this.api)
       throw new Error("no Home Assistant API access (no Supervisor socket or token; is homeassistant_api enabled?)");
     const engine = await this.ttsEngine(id);
@@ -669,16 +678,9 @@ export class Announcer {
     const d = (await r.json()) as { url?: string; path?: string };
     // Prefer the path through our own API base: HA's absolute `url` uses its configured internal or
     // external URL, which the add-on may not be able to reach.
-    if (d.path) {
-      const clip = this.fetchClip(d.path);
-      clip.catch(() => {}); // awaited once the call is asked for; a failure before that is not unhandled
-      return { source: clip, engine, display: d.path };
-    }
-    if (d.url) {
-      const clip = this.fetch(d.url);
-      clip.catch(() => {});
-      return { source: clip, engine, display: shownUrl(d.url) };
-    }
+    const { path, url } = d;
+    if (path) return { clip: () => this.fetchClip(path), engine, display: path };
+    if (url) return { clip: () => this.fetch(url), engine, display: shownUrl(url) };
     throw new Error(`tts_get_url returned no URL: ${JSON.stringify(d).slice(0, 200)}`);
   }
 

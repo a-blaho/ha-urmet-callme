@@ -1,7 +1,8 @@
 // Add-on entry point, the composition root: read the options (config.ts), get the MQTT broker
 // (supervisor.ts), connect the session (startup.ts), build what the account's places need (the
 // 2Voice service, the MQTT bridge, the doorbells, the cameras: cameras.ts), keep it maintained
-// (maintenance.ts), and stop it in order. The places' activations come last (startup.ts).
+// (maintenance.ts), and stop it in order. The places' activations come last, and then the Ipercom
+// places the start went on without are asked again (startup.ts).
 import { Announcer } from "./announce.js";
 import { CallMe } from "./callme.js";
 import { CameraPipeline } from "./cameraPipeline.js";
@@ -9,11 +10,18 @@ import { publishCameraEntities, startCameras, type CameraSet } from "./cameras.j
 import { LoginRefusedError } from "./cloud.js";
 import { loadConfig, optionsBroker } from "./config.js";
 import { type IngressPanel, startIngressServer } from "./ingress.js";
-import type { Door } from "./ipercom.js";
 import { keepLoginOutOfLogs, logger, setLevel } from "./logger.js";
 import { keepMaintained } from "./maintenance.js";
 import { MqttBridge } from "./mqtt.js";
-import { firstConnect, placeActivations, refusedNotice, sessionAndEntrances, twoVoiceEntrances } from "./startup.js";
+import {
+  firstConnect,
+  type IpercomEntrances,
+  lateEntrances,
+  placeActivations,
+  refusedNotice,
+  sessionAndEntrances,
+  twoVoiceEntrances,
+} from "./startup.js";
 import { type Broker, brokerOf, describeApi, supervisorApi } from "./supervisor.js";
 import { TwoVoiceDoor, TwoVoiceStation } from "./twoVoiceStation.js";
 import { reasonOf } from "./util.js";
@@ -115,9 +123,9 @@ async function main() {
   // why, in the log and on the panel, and idles until it is restarted with that put right.
   panel?.notice("Connecting to the Urmet cloud and the intercom.");
   let failures = 0;
-  let doors: Door[];
+  let started: IpercomEntrances;
   try {
-    doors = await firstConnect(
+    started = await firstConnect(
       () => sessionAndEntrances(callme),
       ({ attempt, error, retryInS }) => {
         failures = attempt;
@@ -134,6 +142,7 @@ async function main() {
   }
   if (failures) log.info(`connected at attempt ${failures + 1}`);
   panel?.notice();
+  const doors = started.doors;
 
   // Split places by family: IPERCOM opens doors with the pure-Node open_door_req; 2Voice needs the
   // liblinphone DTMF path. Only IPERCOM places have a gateway/residentDoors (their entrances were
@@ -177,10 +186,12 @@ async function main() {
   let video: VideoService | undefined;
   let cameras: CameraSet | undefined;
   let endMaintenance = (): void => {};
+  const lateAsking = new AbortController(); // the places that missed the start, asked again (below)
   let servicesStopped: Promise<void> | undefined;
   const stopServices = (): Promise<void> =>
     (servicesStopped ??= (async () => {
       endMaintenance();
+      lateAsking.abort();
       announcer?.stop();
       cameras?.pipeline?.stop(); // nobody gets a camera from here on
       const results = await Promise.allSettled([video?.stop(), twoVoice?.stop()]);
@@ -386,6 +397,22 @@ async function main() {
       log.warn(`activations: ${reasonOf(e)}`);
     }
   }
+
+  // And the Ipercom places the start went on without: asked again until each answers, and what each
+  // then gives published as the start would have (startup.ts lateEntrances). Not before the
+  // activations above, which asked every place whose software version was known by then; only with
+  // MQTT, as nothing else would show them; and never once what runs has been stopped (stopServices).
+  const late = bridge;
+  if (late && started.missed.length && !lateAsking.signal.aborted)
+    void lateEntrances(
+      callme,
+      started.missed,
+      (found, activations) => {
+        late.publishEntrances(found);
+        late.publishActivations(activations);
+      },
+      lateAsking.signal,
+    ).catch((e) => log.warn(`entrances asked for again: ${reasonOf(e)}`));
 }
 
 main().catch((e) => {

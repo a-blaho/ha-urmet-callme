@@ -75,7 +75,9 @@ from 1.6.0 on your station, please open an issue with a `debug` log.
   replaced it, so of a quick second and third message only the first and the last were heard. They
   now play one after another, each to its end, in the order they were sent: per 2Voice place, and
   for all cameras of an Ipercom system (they share one call). One that fails lets the next one go;
-  up to five can wait.
+  up to five can wait. Each one's audio is fetched when its turn comes and before its call is asked
+  for, so one whose audio cannot be had no longer answers a ringing visitor or takes the camera from
+  whoever watches it.
 - **A login the cloud refuses is explained, and not sent again.** A wrong password used to end in
   three logins and `sipdata HTTP 302`, again at every watchdog restart. The add-on now asks the
   cloud why, as the app does, and tells a wrong email or password, an account never activated and
@@ -91,7 +93,14 @@ from 1.6.0 on your station, please open an issue with a `debug` log.
   (`login HTTP 500`), an intercom that does not answer: each ended the add-on, which stayed
   stopped. It now tries again after 5, 10, 20 and 40 seconds and then once a minute, for as long as
   it takes, with a `cannot start yet (attempt …)` line each time and the latest reason on the
-  **Open Web UI** page. A request to the cloud is given up after 20 s, as in the app.
+  **Open Web UI** page. A request to the cloud is given up after 20 s, as in the app. An Ipercom
+  place that does not answer no longer fails the start when the account has a 2Voice place, or
+  another Ipercom place answered with no entrances in its list: the add-on starts.
+- **A place that did not answer at the start is asked again.** With several places, the add-on
+  starts with the ones that answer, and one that did not had no door buttons, doorbells or
+  activations until the add-on was restarted. It is now asked again after 30 seconds, then less and
+  less often, at most every ten minutes, until it answers, and they appear then. Its cameras still
+  come at the next start, so that the streams you use keep their numbers.
 - **Home Assistant's MQTT broker is waited for.** A broker that was not there at start (Mosquitto not
   up yet, or its registration lost, as after the Supervisor's 2026.12.2 update) left the add-on
   without MQTT until a restart. It now asks again (`no MQTT broker yet (attempt …)`, with the

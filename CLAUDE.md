@@ -38,16 +38,16 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
 
 | Module | Role |
 |---|---|
-| `index.ts` | composition root: wiring, the broker first (Home Assistant's, asked for until the Supervisor has one), the two ends of a run (a stop request; a login refused at a reconnect), both through one ordered stop of what is running; the places' activations last, once everything else is up |
+| `index.ts` | composition root: wiring, the broker first (Home Assistant's, asked for until the Supervisor has one), the two ends of a run (a stop request; a login refused at a reconnect), both through one ordered stop of what is running; the places' activations last, once everything else is up, and then the Ipercom places the start went on without, asked again (`lateEntrances`) |
 | `config.ts` | the options, typed, each checked against the schema's bounds whichever source it came from (the Supervisor's file; the environment outside Home Assistant): a value that does not pass is replaced by its default and named in the log (`readOptions`), never shown when it is a login, a password or the broker's address; the broker the options name, as the MQTT client is handed it: the parts of its address, and the login beside them (`optionsBroker`; MQTT.js parses no address of ours: its parser threw on a `%` in a password and misread WebSocket addresses that pass the check, and either ended the add-on at every start) |
 | `supervisor.ts` | the Supervisor as the add-on reaches it: its socket wherever it offers one, the token only where it does not (`supervisorApi`, `apiRequest`), Home Assistant's API behind it (`homeAssistantApi`, for announcements), and Home Assistant's broker, or the Supervisor's own words for why there is none (`brokerOf`) |
 | `cameras.ts` | the cameras of both families: which come up and in which order (`startCameras`), and the entities that exist only with cameras (`publishCameraEntities`: announce, hang up, microphone, next camera) |
-| `startup.ts`, `maintenance.ts`, `ingress.ts` | the first connect, tried until it works or the login is refused (`firstConnect`), the 2Voice entrances that are opened by message (`twoVoiceEntrances`) and the places' activations (`placeActivations`), neither of which can fail the start; the 25 s maintenance tick, one pass at a time, ended by a refused login (`keepMaintained`); the ingress panel, served to Home Assistant's proxy only: go2rtc's UI, and one sentence (`notice`) while the add-on is not working |
+| `startup.ts`, `maintenance.ts`, `ingress.ts` | the first connect, tried until it works or the login is refused (`firstConnect`), which needs one Ipercom place's list of entrances, an empty one included, or none at all with a 2Voice place (`ipercomEntrances`: a place that does not answer is started without its entrances, and asked for them again once the add-on runs, with growing pauses up to ten minutes, until it answers: `lateEntrances`, which then hands over its entrances, and its activations where the start could not tell yet; never its cameras, whose order is people's dashboards), the 2Voice entrances that are opened by message (`twoVoiceEntrances`) and the places' activations (`placeActivations`), neither of which can fail the start; the 25 s maintenance tick, one pass at a time, ended by a refused login (`keepMaintained`); the ingress panel, served to Home Assistant's proxy only: go2rtc's UI, and one sentence (`notice`) while the add-on is not working |
 | `cloud.ts` | Urmet cloud HTTP: login (and, when it fails, the cloud's reason: `LoginRefusedError`), `sipdata`, `get_my_devices`, unique account creation |
 | `urmetCrypto.ts`, `token.ts`, `query.ts` | the `sipdata` cipher, the MESSAGE token, the MESSAGE body |
 | `sipClient.ts` | one TLS socket per account: REGISTER, out-of-dialog MESSAGE (a request is done at its delivery and its reply read when it comes, `sendRequest`; a reply that reached another account is matched like one that came here, `acceptReply`; a body that is no JSON object, or a field that is not text, is nobody's: anyone can send an account a MESSAGE, and a throw in the socket's handler ends the add-on), inbound INVITE ring-only; a challenge is answered with the algorithm it names (`answerChallenge`); a message is read within bounds (`MAX_HEAD`, `MAX_BODY`, a Content-Length of digits only: past them the connection is dropped and the next pass makes a new one), header names in their short form as the full ones, and `_start`/`_raw` are set after a sender's headers |
 | `callme.ts` | the session: cloud login, instance SIP account, places (updated in place on reconnect), SIP registration and its maintenance pass (`maintain`); thin by-place-id delegates to the three below |
-| `place.ts`, `ipercom.ts`, `doorbell.ts`, `stationDiscovery.ts` | the place model and `familyOf`, and what a place's own software version lets it be asked by message, as in the app (`offersActivations`, `twoVoiceDoorRequests`); the Ipercom gateway MESSAGE protocol (resolve, doors, activations, devices, open, activate, call/cancel and the place's answer to those, `placeAnswer`), whose door and activation requests also serve 1760 2Voice stations on new firmware (sent to the OUT account); per-place doorbell listeners; the phase-B place the cloud does not list (introduction, census, ring) |
+| `place.ts`, `ipercom.ts`, `doorbell.ts`, `stationDiscovery.ts` | the place model and `familyOf`, and what a place's own software version lets it be asked by message, as in the app (`offersActivations`, `twoVoiceDoorRequests`); the Ipercom gateway MESSAGE protocol (resolve, doors, activations, devices, open, activate, call/cancel and the place's answer to those, `placeAnswer`, which never throws: it is read where nothing waits for a rejection), whose door and activation requests also serve 1760 2Voice stations on new firmware (sent to the OUT account); per-place doorbell listeners; the phase-B place the cloud does not list (introduction, census, ring) |
 | `twoVoiceStation.ts` | 2Voice: one persistent `station` helper per place; door/gate/ready/announce and, with video, the camera on its single call |
 | `video.ts` | Ipercom camera service: shared account B, `recv`, one slot (`holder`) and one explicit call state (`requested` / `answered` / `live`); what a viewer asks (`view`), what the place answers (`readAnswer`), what recv reports (`onRecvLine`) |
 | `cameraPipeline.ts`, `go2rtc.ts`, `go2rtcGate.ts`, `helperProtocol.ts` | what a camera is to the rest of the add-on, whichever family serves it (`Camera`, `CameraService`: `video.ts` and `twoVoiceStation.ts` are both behind it); the one go2rtc and the one control endpoint for all of them (`CameraPipeline`, `controlHandler`), the check of the address a camera is published to, the FIFOs of announcements and the microphone, what a camera service does to the system (`HelperProcs`), the hardened go2rtc config (and, with `two_way_audio`, its backchannel source per stream), the helper stdin/stdout alphabet of both helpers; the API port, which is the add-on's filter in front of go2rtc's API, itself on a unix socket only (`refusal`, `startGate`) |
@@ -94,7 +94,9 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
   gets that call or is told that it failed, and nothing is left over for a later call, where a
   press would open a door long after it was made; nor does a press wait for its turn for longer
   than `press_wait_ms` (30 s, behind a row of camera switches): it is then given up and said to have
-  failed, before the control plane stops waiting for it (45 s). The control plane takes the answers
+  failed, before the control plane stops waiting for it (45 s), by whatever finds it first
+  (`st_send_due` gives up before it sends: a command, which comes in the round before the tick,
+  found such a press at the head and sent it). The control plane takes the answers
   of a kind in the order of its commands and sends at most `STATION_QUEUE` presses and switches,
   counting those it no longer waits for: the helper answers them in their turn, and one that found
   the queue full was answered ahead of them. A call that is due again is not placed into a
@@ -196,7 +198,9 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
   call it can be had on, as on the app's screen for a call that comes in. The lists (entrances,
   cameras) are still read at the start, so that the entities exist and are back when the cloud says
   otherwise, but the start does not depend on such a place's answer (`ipercomEntrances`: it gets
-  the usual 15 s, and without one the place has no entrances and the start goes on); the flag
+  the usual 15 s, and without one the place has no entrances and the start goes on; it is not asked
+  again later, `lateEntrances`, and on Ipercom it then has no doorbell either: the doorbells are
+  its entrances'); the flag
   itself is read again only at a reconnect. Activations are the exception, as
   in the app, whose capability for them comes only with a lookup it never makes at such a place
   (`BrokerInfoRefresher.perform`): `offersActivations` is false there, so none are asked for, and
@@ -278,7 +282,9 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
   so there "no call took it" is known only when `LIMITS.startMs` stops the writer (50 s); a writer
   whose source fails ends at once on both. How a writer ended is read at its `close`, never its
   `exit`, which can come before the last of its output. Its place in line is taken at the request,
-  before its clip is rendered, and at most `MAX_WAITING` wait. Never let a newer one replace or
+  and at most `MAX_WAITING` wait; its clip is rendered and fetched only at its turn, and before its
+  call is asked for: what waits holds no clip (each can be `MAX_CLIP_BYTES`), and a clip that cannot
+  be had leaves a ring to the visitor and the camera to its viewer. Never let a newer one replace or
   overtake one in line: with replacing, of a quick second and third message only the first and the
   last were heard (box test, 2026-12-15). Every wait of the line has an end (`LIMITS`: a writer no
   call takes the clip from, or one stuck at it, is stopped; a target that never says the call is
@@ -336,7 +342,10 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
   So go2rtc's API listens on a unix socket only (`GO2RTC_API_SOCKET`, `api.listen` empty), and the
   API port is `go2rtcGate.ts`: it passes on only what the WebRTC card and go2rtc's stream pages
   use (`RULES`), only for the add-on's streams (`OWN_STREAM`, `urmet_cam_<n>`), with a query of
-  known parameters and a bounded body, and refuses everything else, a WebSocket upgrade included.
+  known parameters and no body, and refuses everything else, a WebSocket upgrade included. Not
+  the plain offer (`POST /api/webrtc`), which `go2rtc.ts` does not even register: go2rtc 1.9.14
+  made the sender of an offer whose media only go to go2rtc a source of the stream it named
+  (measured), where the card and the pages signal over `/api/ws`, on which `src` makes a viewer.
   An upgrade it passes on gets nothing of the client's through until go2rtc has switched over
   (`forwardUpgrade`): go2rtc 1.9.14 answers a handshake it refuses and then reads the connection on
   as HTTP, so a request written behind the handshake reached the API unfiltered (measured).
@@ -359,11 +368,12 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
   learns it (`callme.ts`, `place.ts`, `cloud.ts`, `video.ts`, `stationDiscovery.ts`, `ipercom.ts`), a
   MAC-shaped one in every way it is written, and is replaced by a label that names no place
   (`<OUT account 2>`): a place's id can be made of the MAC a 2Voice station's account is named after.
-  It is handed over before a line names it: `sipClient.ts` writes a message to the log once it has
-  read it (`dispatch`), and the bindings of a REGISTER's reply reach the station discovery before
-  the reply is written (`onBindings`); a station that rings while none is known is handed over
-  before the ring's line. Nor is an announcement's address shown with its query (`shownUrl`,
-  `announce.ts`): a signed address has its key there.
+  It is handed over before a line names it: `sipClient.ts` writes a message to the log once it has read
+  it (`dispatch`, and `acceptReply` for one a media helper hands on), and whole: a line cut short can
+  end inside a name, and what is left of it is not matched; and the bindings of a REGISTER's reply
+  reach the station discovery before the reply is written (`onBindings`); a station that rings while
+  none is known is handed over before the ring's line. Nor is an announcement's address shown with its
+  query (`shownUrl`, `announce.ts`): a signed address has its key there.
   An Ipercom gateway is named in the place's answer (`sip_address`), which `debug` writes before the
   add-on reads it, so `fitForLog` learns that name from the field itself, in the line that has it.
 - **A posted log locates nobody.** The registrar's replies, which `debug` writes whole, name the

@@ -123,15 +123,22 @@ export type PlaceAnswer =
   | { outcome: "refused"; code: number; why: string }
   | { outcome: "silence" };
 
-/** Read the reply to `typeReq` (null: none came). */
+/** A field of a reply as text, for the reason given. String() and a template literal call an object's
+ *  toString, and `{"toString": null}` is JSON: they throw on it. An object or a list is shown as one. */
+const fieldText = (v: unknown, max: number): string =>
+  (v !== null && typeof v === "object" ? (Array.isArray(v) ? "[…]" : "{…}") : String(v)).slice(0, max);
+
+/** Read the reply to `typeReq` (null: none came). Never throws, whatever the reply holds: the
+ *  answer to a camera request is read where nothing waits for a rejection (deviceCall, and
+ *  video.ts readAnswer), and a throw there ended the add-on. */
 export function placeAnswer(typeReq: string, reply: any): PlaceAnswer {
   if (reply == null) return { outcome: "silence" };
   // The app takes a reply of another kind under this id for an error of its own, not for an answer.
   if (reply.type !== typeReq.replace(/_req$/, "_resp"))
-    return { outcome: "refused", code: -1, why: `an answer of another kind (${String(reply.type).slice(0, 40)})` };
+    return { outcome: "refused", code: -1, why: `an answer of another kind (${fieldText(reply.type, 40)})` };
   if (reply.result === 0) return { outcome: "accepted" };
-  const code = Number(reply.result);
-  return { outcome: "refused", code, why: RESULT_MEANS[code] ?? `result ${String(reply.result).slice(0, 12)}` };
+  const code = reply.result !== null && typeof reply.result === "object" ? NaN : Number(reply.result);
+  return { outcome: "refused", code, why: RESULT_MEANS[code] ?? `result ${fieldText(reply.result, 12)}` };
 }
 
 /** Options for a device (camera) call/cancel request. */

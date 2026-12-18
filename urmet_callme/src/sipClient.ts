@@ -540,7 +540,7 @@ export class SipClient {
     const callId = headers["call-id"] || "";
     if (method === "MESSAGE") {
       this.respondTo(headers, 200, "OK");
-      this.onInboundMessage(headers, body);
+      this.readMessage(body); // in the log whole, with the rest of the request, once read (show)
     } else if (method === "OPTIONS") this.respondTo(headers, 200, "OK");
     else if (method === "INVITE") {
       // Inbound call to this account. On the doorbell (channel-account) client this is a
@@ -609,11 +609,6 @@ export class SipClient {
     } catch {
       /* ignore */
     }
-  }
-
-  private onInboundMessage(headers: Record<string, string>, body: string) {
-    this.readMessage(body);
-    log.debug(`<<< inbound MESSAGE: ${body.slice(0, 160)}`); // once read: see dispatch
   }
 
   private readMessage(body: string) {
@@ -760,6 +755,9 @@ export class SipClient {
    *  it came. The app has one receiver for the messages of all its accounts
    *  (LinphoneMessageReceiverSipClient) in front of the same matching by id. */
   acceptReply(body: string): void {
-    this.onInboundMessage({}, body);
+    this.readMessage(body);
+    // Once read, as every message is (dispatch), and whole: a line cut short can end inside an
+    // account's name, and a name cut short is no longer matched (logger.ts keepAccountOutOfLogs).
+    log.debug(`<<< MESSAGE handed on by a media helper:\n${body}\n---`);
   }
 }

@@ -55,6 +55,9 @@ D=$(mktemp -d)
 server_pid=
 helper_pid=
 cleanup() {
+  # Every step, whatever became of the one before: under -e a step that failed (a kill of a process
+  # already gone, after a run cut short) ended the trap, and the system's bundle stayed away.
+  set +e
   [ -n "$helper_pid" ] && kill "$helper_pid" 2>/dev/null
   [ -n "$server_pid" ] && kill "$server_pid" 2>/dev/null
   [ -f "$D/bundle.away" ] && mv "$D/bundle.away" "$BUNDLE"

@@ -242,6 +242,49 @@ test("publishes one button per relay and one doorbell per entrance, with stable 
   assert.ok(fake.published.some((p) => p.topic === "homeassistant/lock/urmet_dev_1_7_door/config" && p.payload === ""));
 });
 
+test("entrances read after the start get the start's buttons and doorbells: a ring finds them, a press goes out, nothing is removed", async () => {
+  const fake = new FakeMqtt();
+  const { b, opened } = bridge(fake, undefined, ALL_ON, [
+    { id: "dev-1", name: "Home" },
+    { id: "dev-2", name: "Flat" },
+  ]);
+  await b.start(doors); // dev-1's: dev-2 did not answer at the start
+  const rings = () => fake.published.filter((p) => p.topic.endsWith("/event") && p.payload).map((p) => p.topic);
+  const ring = { placeId: "dev-2", from: "<sip:2.1_@sip.urmet.com>", caller: "Panel" };
+  b.ringDoorbell(ring);
+  assert.deepEqual(rings(), [], "no doorbell there yet");
+
+  const before = fake.published.length;
+  b.publishEntrances([{ placeId: "dev-2", doorId: 5, name: "Flat entrance", hasDoor: true, hasGate: false, topology: "2.1#" }]);
+  const now = fake.published.slice(before);
+  const door = fake.config("button", "urmet_dev_2_5_door")!;
+  assert.equal(door.name, "Flat entrance door");
+  assert.deepEqual(door.availability, [{ topic: "urmet/callme/availability" }, { topic: "urmet/callme/place/dev_2/availability" }]);
+  assert.equal(fake.held("urmet/callme/place/dev_2/availability"), "online");
+  assert.ok(fake.config("event", "urmet_dev_2_5_doorbell"));
+  assert.deepEqual(
+    now.filter((p) => p.topic.endsWith("/config") && !p.payload).map((p) => p.topic),
+    [
+      "homeassistant/lock/urmet_dev_2_5_door/config",
+      "homeassistant/lock/urmet_dev_2_5_gate/config",
+      "homeassistant/binary_sensor/urmet_dev_2_5_doorbell/config",
+    ],
+    "what older builds published for these entrances is cleared, and nothing else",
+  );
+  assert.ok(fake.held(cfgOf("button", "urmet_dev_1_7_door")), "the start's entities stay");
+
+  b.ringDoorbell(ring);
+  assert.deepEqual(rings(), ["urmet/callme/urmet_dev_2_5_doorbell/event"]);
+  fake.message("urmet/callme/urmet_dev_2_5_door/set", "OPEN");
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(opened, [[5, "door", "dev-2"]]);
+
+  await b.stop(); // a shutdown, or a refused login, while a place was asked again
+  const [published, subscribed] = [fake.published.length, fake.subscribed.length];
+  b.publishEntrances([{ placeId: "dev-2", doorId: 6, name: "Cellar", hasDoor: true, hasGate: false, topology: "2.2#" }]);
+  assert.deepEqual([fake.published.length, fake.subscribed.length], [published, subscribed]);
+});
+
 test("routes a press to the right relay and ignores unknown topics", async () => {
   const fake = new FakeMqtt();
   const { b, opened } = bridge(fake);
@@ -526,6 +569,7 @@ test("whatever the options, nothing a run publishes is removed in that run", asy
       { placeId: "dev-1", id: 4, name: "A-007", trigger: "" },
       { placeId: "p2", id: 0, name: "Porch", trigger: "" },
     ]);
+    b.publishEntrances([{ placeId: "dev-1", doorId: 9, name: "Garage", hasDoor: true, hasGate: false, topology: "1.4#" }]);
 
     const live = fake.published.filter((p) => p.topic.endsWith("/config") && p.payload).map((p) => p.topic);
     const has = (suffix: string) => live.some((t) => t.endsWith(`${suffix}/config`));
@@ -552,6 +596,8 @@ test("whatever the options, nothing a run publishes is removed in that run", asy
     assert.equal(has("_microphone"), entities.video && entities.twoWayAudio, label);
     assert.ok(has("_2voice_announce") && has("_7_door") && has("_2voice_prewarm"), label);
     assert.ok(has("urmet_dev_1_4_activation") && has("urmet_p2_0_activation"), label);
+    assert.ok(has("urmet_dev_1_9_door"), label);
+    assert.equal(has("urmet_dev_1_9_doorbell"), entities.doorbell, label);
 
     // The broker answers the question with everything it holds, this run's entities included.
     const before = fake.published.length;

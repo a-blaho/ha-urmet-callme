@@ -530,6 +530,9 @@ static void st_presses_expire(Station *S, long long now) {
 
 /* The head of the queue goes out when it may; the rest waits behind it. */
 static void st_send_due(Station *S, long long now) {
+  /* What is past its time is given up first, whoever finds it: the tick, or a command that comes
+   * in the round before the tick (a round can be long: the media library holds the loop). */
+  st_presses_expire(S, now);
   if (S->queued == 0 || S->phase != ST_CALL_UP) return;
   const char head = S->queue[0];
   if (head == '1' || head == '2') { /* a door or gate press */
@@ -587,6 +590,7 @@ static void st_send_due(Station *S, long long now) {
 
 /* A press or a switch was asked for: it goes out now if it can, and the log says why if not. */
 static void st_asked(Station *S, char c, long long now) {
+  st_presses_expire(S, now); /* (before the count: a press given up here is not this one going out) */
   const int before = S->queued;
   st_send_due(S, now);
   if (S->queued < before || S->phase != ST_CALL_UP) return;
@@ -916,7 +920,6 @@ static void station_tick(Station *S, long long now) {
     if ((S->audio_want || talk || mic_wanted) && S->audio == ST_AUDIO_CLOSED) st_open_audio(S, talk && !mic_wanted, now);
   }
   /* The presses and switches that wait: one, and the next when that one is out. */
-  st_presses_expire(S, now);
   st_send_due(S, now);
 
   /* The announcement: the call is held for the clip until it must have started; while it plays

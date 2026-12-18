@@ -276,11 +276,35 @@ test("an inbound request goes into the log once it was read: the station an intr
   sip.onIntroduction = ({ mac }) => keepAccountOutOfLogs(mac.replace(/:/g, "_"), "<intro OUT account>");
   sock.request("MESSAGE", "intro-1", [], JSON.stringify({ type: "introduction_resp", mac: "00:1E:E0:0D:0E:0F", name: "Hall" }));
   const lines = logged.mock.calls.map((c) => String(c.arguments[0])).filter((l) => l.includes("<<< "));
-  assert.equal(lines.length, 2, lines.join("\n"));
+  assert.equal(lines.length, 1, lines.join("\n"));
   for (const line of lines) {
     assert.doesNotMatch(line, /0D[:_]?0E[:_]?0F/i);
     assert.ok(line.includes('"mac":"<intro OUT account>"'), line);
   }
+});
+
+test("a MESSAGE is in the log whole, never cut short: an account cut in two is no longer matched", async (t) => {
+  const logged = t.mock.method(console, "log", () => {});
+  setLevel("debug");
+  t.after(() => setLevel("info"));
+  const { sock, sip } = await connected();
+  sip.onIntroduction = ({ mac }) => keepAccountOutOfLogs(mac.replace(/:/g, "_"), "<cut OUT account>");
+  // The MAC across the 160th character, where a shortened line of the message used to end:
+  // 36 characters before the name, 9 after it, 11 of the MAC.
+  const name = "x".repeat(160 - 36 - 9 - 11);
+  const intro = JSON.stringify({ type: "introduction_resp", name, mac: "00:1E:E0:1A:2B:3C" });
+  assert.equal(intro.indexOf("00:1E:E0:1A") + 11, 160);
+  sock.request("MESSAGE", "intro-cut", [], intro);
+  // One a media helper hands on: the gateway's reply to a camera request, sent to the camera account.
+  keepAccountOutOfLogs("00_1E_E0_4D_5E_6F", "<cut device account>");
+  const reply = JSON.stringify({ id: 4242, type: "call_device_resp", result: 0, note: "y".repeat(88), from: "00_1E_E0_4D_5E_6F" });
+  assert.ok(reply.indexOf("00_1E_E0_4D") < 160 && reply.indexOf("00_1E_E0_4D") + 17 > 160);
+  sip.acceptReply(reply);
+  const lines = logged.mock.calls.map((c) => String(c.arguments[0])).filter((l) => l.includes("<<< "));
+  assert.equal(lines.length, 2, lines.join("\n"));
+  for (const line of lines) assert.doesNotMatch(line, /E0[:_]?1A|E0[:_]?4D/i, line);
+  assert.ok(lines[0].includes('"mac":"<cut OUT account>"'), lines[0]);
+  assert.ok(lines[1].includes('"from":"<cut device account>"'), lines[1]);
 });
 
 test("a MESSAGE reply is correlated by body id, inbound MESSAGEs are acked, keepalives are skipped", async () => {

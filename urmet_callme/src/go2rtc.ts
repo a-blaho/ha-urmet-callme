@@ -88,16 +88,11 @@ export function webrtcListen(ports: Go2rtcPorts): string {
 const MODULES = ["api", "ws", "rtsp", "webrtc", "mp4", "mjpeg", "exec"];
 // HTTP paths that get registered. "/" is go2rtc's static web UI (the ingress panel), "/api" its
 // version/info line (the UI fetches it), "/api/streams" the stream list, "/api/ws" the card's
-// signalling endpoint, "/api/webrtc" the plain WHEP-style offer/answer, "/api/frame.jpeg" a still.
+// signalling endpoint, "/api/frame.jpeg" a still. Not "/api/webrtc", the plain offer/answer: nothing
+// the add-on serves uses it, and go2rtc made the sender of an offer that only sends into a source of
+// the stream it named (go2rtcGate.ts has the measurement).
 // What of them reaches go2rtc, and in which shape, is the filter's to say (go2rtcGate.ts RULES).
-const API_PATHS = [
-  "/",
-  "/api",
-  "/api/streams",
-  "/api/ws",
-  "/api/webrtc",
-  "/api/frame.jpeg",
-];
+const API_PATHS = ["/", "/api", "/api/streams", "/api/ws", "/api/frame.jpeg"];
 
 const yamlList = (xs: string[]) => `[${xs.map((x) => JSON.stringify(x)).join(", ")}]`;
 
