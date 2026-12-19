@@ -5,7 +5,7 @@ import { createServer, request, Server } from "node:http";
 import { AddressInfo, connect, createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { gateServer, OWN_STREAM, refusal, startGate } from "./go2rtcGate.js";
+import { cardMessage, ClientFrames, gateServer, OWN_STREAM, refusal, startGate } from "./go2rtcGate.js";
 
 const ask = (method: string, url: string, headers: Record<string, string> = {}, websocket = false) =>
   refusal({ method, url, headers }, websocket);
@@ -155,10 +155,17 @@ function listening(t: { after(fn: () => void): void }, server: Server): Promise<
   return new Promise((resolve) => server.listen(0, HERE, () => resolve((server.address() as AddressInfo).port)));
 }
 
+/** go2rtc's first message on a WebSocket, as the stand-in sends it: a server's frame, unmasked. */
+const GREETING = Buffer.concat([Buffer.from([0x81, 5]), Buffer.from("hello")]);
+
 /** What stands in for go2rtc, on a socket in a directory of its own: it answers a request with its
- *  path and the Host it was given, echoes on a WebSocket, and keeps a list of what it was asked. */
-async function go2rtcStandIn(t: { after(fn: () => void): void }): Promise<{ path: string; asked: string[] }> {
+ *  path and the Host it was given, greets on a WebSocket and keeps what it gets there (`ws`), and
+ *  keeps a list of what it was asked. */
+async function go2rtcStandIn(
+  t: { after(fn: () => void): void },
+): Promise<{ path: string; asked: string[]; ws: { got: Buffer; over: boolean } }> {
   const asked: string[] = [];
+  const ws = { got: Buffer.alloc(0), over: false };
   const server = createServer((req, res) => {
     let body = "";
     req.setEncoding("utf8");
@@ -170,9 +177,15 @@ async function go2rtcStandIn(t: { after(fn: () => void): void }): Promise<{ path
     });
   });
   server.on("upgrade", (req, socket) => {
-    asked.push(`UPGRADE ${req.url} origin=${req.headers.origin ?? "-"}`);
+    asked.push(`UPGRADE ${req.url} origin=${req.headers.origin ?? "-"} extensions=${req.headers["sec-websocket-extensions"] ?? "-"}`);
     socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
-    socket.pipe(socket);
+    socket.write(GREETING);
+    socket.on("data", (chunk: Buffer) => (ws.got = Buffer.concat([ws.got, chunk])));
+    socket.on("error", () => undefined);
+    socket.on("end", () => {
+      ws.over = true; // the other end is gone (the server keeps its own side open until told)
+      socket.end();
+    });
   });
   const dir = mkdtempSync(join(tmpdir(), "go2rtc-"));
   const path = join(dir, "api.sock");
@@ -182,7 +195,7 @@ async function go2rtcStandIn(t: { after(fn: () => void): void }): Promise<{ path
     rmSync(dir, { recursive: true, force: true });
   });
   await new Promise<void>((resolve) => server.listen(path, resolve));
-  return { path, asked };
+  return { path, asked, ws };
 }
 
 function send(port: number, method: string, path: string, body?: string): Promise<{ status: number; body: string }> {
@@ -219,6 +232,171 @@ function upgrade(port: number, path: string, say = ""): Promise<string> {
   });
 }
 
+/** One WebSocket frame as a client writes it (RFC 6455): masked, unless told otherwise. */
+function frame(
+  payload: string | Buffer,
+  { opcode = 0x1, fin = true, mask = true, rsv = 0 }: { opcode?: number; fin?: boolean; mask?: boolean; rsv?: number } = {},
+): Buffer {
+  const data = typeof payload === "string" ? Buffer.from(payload) : payload;
+  const n = data.length;
+  const m = mask ? 0x80 : 0;
+  const head = [(fin ? 0x80 : 0) | rsv | opcode];
+  if (n < 126) head.push(m | n);
+  else if (n < 65536) head.push(m | 126, n >> 8, n & 0xff);
+  else head.push(m | 127, 0, 0, 0, 0, (n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff);
+  const key = mask ? Buffer.from([0x37, 0xfa, 0x21, 0x3d]) : Buffer.alloc(0);
+  return Buffer.concat([Buffer.from(head), key, Buffer.from(data.map((b, i) => (mask ? b ^ key[i & 3] : b)))]);
+}
+
+/** The frames in `bytes`, as a server reads them. */
+function framesIn(bytes: Buffer): { fin: boolean; opcode: number; masked: boolean; text: string }[] {
+  const out = [];
+  for (let at = 0; at < bytes.length; ) {
+    let n = bytes[at + 1] & 0x7f;
+    let p = at + 2;
+    if (n === 126) (n = bytes.readUInt16BE(p)), (p += 2);
+    else if (n === 127) (n = Number(bytes.readBigUInt64BE(p))), (p += 8);
+    const masked = (bytes[at + 1] & 0x80) !== 0;
+    const key = bytes.subarray(p, masked ? (p += 4) : p);
+    const payload = Buffer.from(bytes.subarray(p, p + n).map((b, i) => (masked ? b ^ key[i & 3] : b)));
+    out.push({ fin: (bytes[at] & 0x80) !== 0, opcode: bytes[at] & 0x0f, masked, text: payload.toString() });
+    at = p + n;
+  }
+  return out;
+}
+
+/** A WebSocket through the API port, as the card opens one: the handshake, and once go2rtc has
+ *  greeted, `frames`. Resolves with all the client got, and whether the API port closed the
+ *  connection (the client leaves it after 300 ms). */
+function conversation(port: number, path: string, frames: Buffer[]): Promise<{ got: Buffer; closed: boolean }> {
+  return new Promise((resolve) => {
+    let got = Buffer.alloc(0);
+    let left: NodeJS.Timeout | undefined;
+    let leaving = false;
+    const socket = connect(port, HERE, () =>
+      socket.write(
+        `GET ${path} HTTP/1.1\r\nHost: homeassistant.local:1984\r\nOrigin: http://homeassistant.local:8123\r\n` +
+          "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n" +
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n",
+      ),
+    );
+    socket.on("data", (chunk: Buffer) => {
+      got = Buffer.concat([got, chunk]);
+      if (left || !got.includes(GREETING)) return;
+      for (const f of frames) socket.write(f);
+      left = setTimeout(() => ((leaving = true), socket.end()), 300);
+    });
+    socket.on("error", () => undefined);
+    socket.on("close", () => {
+      clearTimeout(left);
+      resolve({ got, closed: !leaving });
+    });
+  });
+}
+
+/** Until `probe` holds, for half a second at most. */
+async function until(probe: () => boolean): Promise<void> {
+  for (let i = 0; i < 50 && !probe(); i++) await new Promise((r) => setTimeout(r, 10));
+}
+
+test("an open WebSocket carries to go2rtc the messages the card and the pages send, in their shape, and nothing else", () => {
+  const theirs = [
+    '{"type":"webrtc/offer","value":"v=0\\r\\no=- 1 2 IN IP4 127.0.0.1\\r\\n"}',
+    '{"type":"webrtc/candidate","value":"candidate:1 1 udp 2122260223 192.168.1.20 54400 typ host"}',
+    '{"type":"webrtc/candidate","value":""}',
+    '{"type":"mse","value":"avc1.640029,mp4a.40.2,opus"}',
+    '{"type":"mp4","value":"avc1.640029"}',
+    '{"type":"hls","value":"avc1.640029"}',
+    '{"type":"mjpeg"}',
+  ];
+  for (const m of theirs) assert.deepEqual(cardMessage(Buffer.from(m)), { json: m }, m);
+  // written anew, so that go2rtc reads what was checked: its JSON reader takes a name in any case
+  // and the last of two of the same name, where JSON.parse took the last in its own case
+  assert.deepEqual(cardMessage(Buffer.from(' { "value" : "x" , "type" : "mse" } ')), { json: '{"type":"mse","value":"x"}' });
+  assert.deepEqual(cardMessage(Buffer.from('{"type":"webrtc","type":"mse"}')), { json: '{"type":"mse"}' });
+
+  const refused = [
+    // go2rtc contacts the ICE servers an offer as JSON names (measured on 1.9.14): anywhere at all
+    '{"type":"webrtc","value":{"type":"offer","sdp":"v=0","ice_servers":[{"urls":["stun:192.168.1.1:3478"]}]}}',
+    '{"type":"webrtc/offer","value":"v=0","ice_servers":[{"urls":["turn:10.0.0.1"]}]}',
+    '{"type":"webrtc/offer","value":"v=0","ICE_Servers":[]}',
+    '{"type":"webrtc","value":"v=0"}',
+    '{"Type":"webrtc/offer","value":"v=0"}',
+    '{"type":"webrtc/offer","value":{"sdp":"v=0"}}',
+    '{"type":"mse","value":null}',
+    '{"type":"mse","__proto__":{"value":"x"}}',
+    '{"value":"x"}',
+    '["webrtc/offer","v=0"]',
+    '"webrtc/offer"',
+    "null",
+    '{"type":"mse"',
+  ];
+  for (const m of refused) assert.ok("why" in cardMessage(Buffer.from(m)), m);
+  assert.ok("why" in cardMessage(Buffer.from([0x7b, 0xff, 0x7d])), "nor bytes that are not UTF-8");
+});
+
+test("a client's frames are read as WebSocket has them: whole, in pieces, in fragments, with pings between", () => {
+  const passed: Buffer[] = [];
+  const refusals: string[] = [];
+  const reader = () => {
+    passed.length = 0;
+    refusals.length = 0;
+    return new ClientFrames((f) => passed.push(f), (why) => refusals.push(why));
+  };
+  const offer = JSON.stringify({ type: "webrtc/offer", value: "v=0\r\n" + "a=candidate\r\n".repeat(300) });
+  const mse = '{"type":"mse","value":"avc1.640029"}';
+
+  let r = reader();
+  r.push(Buffer.concat([frame(offer), frame(mse)]));
+  assert.deepEqual(framesIn(Buffer.concat(passed)), [
+    { fin: true, opcode: 1, masked: true, text: offer },
+    { fin: true, opcode: 1, masked: true, text: mse },
+  ], "two messages in one piece, each in a frame of its own, masked as a client's");
+
+  r = reader();
+  for (const byte of frame(offer)) r.push(Buffer.from([byte]));
+  assert.deepEqual(framesIn(Buffer.concat(passed)).map((f) => f.text), [offer], "a message that comes a byte at a time");
+
+  r = reader();
+  const ping = frame("are you there", { opcode: 0x9 });
+  const half = Math.floor(offer.length / 2);
+  r.push(Buffer.concat([frame(offer.slice(0, half), { fin: false }), ping, frame(offer.slice(half), { opcode: 0x0 })]));
+  assert.deepEqual(passed[0], ping, "a ping between the fragments of a message goes on as it came, at once");
+  assert.deepEqual(framesIn(Buffer.concat(passed.slice(1))), [{ fin: true, opcode: 1, masked: true, text: offer }],
+    "and the message whole, once its last fragment is in");
+  const close = frame(Buffer.from([0x03, 0xe8]), { opcode: 0x8 });
+  r.push(close);
+  assert.deepEqual(passed.at(-1), close, "a close goes on as it came");
+  const long = JSON.stringify({ type: "webrtc/offer", value: "x".repeat(60000) });
+  r.push(frame(long));
+  assert.deepEqual(framesIn(passed.at(-1) as Buffer).map((f) => f.text), [long], "a long offer goes on");
+  assert.deepEqual(refusals, []);
+
+  const ends: [string, Buffer][] = [
+    ["an offer with ICE servers of the sender's", frame('{"type":"webrtc","value":{"type":"offer","sdp":"v=0","ice_servers":[{"urls":["stun:192.168.1.1"]}]}}')],
+    ["a binary message", frame(Buffer.from(mse), { opcode: 0x2 })],
+    ["a frame a client did not mask", frame(mse, { mask: false })],
+    ["a compressed frame (an extension nobody agreed on)", frame(mse, { rsv: 0x40 })],
+    ["a kind of frame WebSocket does not have", frame(mse, { opcode: 0x3 })],
+    ["a control frame of a kind WebSocket does not have", frame("", { opcode: 0xb })],
+    ["a ping in pieces", frame("x", { opcode: 0x9, fin: false })],
+    ["a ping too long", frame("x".repeat(126), { opcode: 0x9 })],
+    ["the rest of a message that has not begun", frame(mse, { opcode: 0x0 })],
+    ["a message begun inside another", Buffer.concat([frame("{", { fin: false }), frame(mse)])],
+    ["a message too long, in fragments", Buffer.concat([frame("x".repeat(40000), { fin: false }), frame("x".repeat(40000), { opcode: 0x0 })])],
+  ];
+  for (const [what, bytes] of ends) {
+    r = reader();
+    r.push(bytes);
+    r.push(frame(mse)); // nothing after it is read
+    assert.equal(refusals.length, 1, what);
+    assert.deepEqual(passed, [], `${what}: nothing of it goes on, nor after it`);
+  }
+  r = reader();
+  r.push(Buffer.from([0x81, 0x80 | 127, 0, 0, 0, 1, 0, 0, 0, 0]));
+  assert.equal(refusals.length, 1, "a frame of 4 GB is refused from its header, before anything of it is kept");
+});
+
 test("the API port passes on what may go on, as it came, and keeps the rest from go2rtc", async (t) => {
   const go2rtc = await go2rtcStandIn(t);
   const port = await listening(t, gateServer(go2rtc.path));
@@ -229,9 +407,15 @@ test("the API port passes on what may go on, as it came, and keeps the rest from
   });
   const offer = "v=0 an offer that only sends";
   assert.equal((await send(port, "POST", "/api/webrtc?src=urmet_cam_0", offer)).status, 403);
-  const ws = await upgrade(port, "/api/ws?src=urmet_cam_0", "ping");
-  assert.match(ws, /^HTTP\/1\.1 101 /);
-  assert.ok(ws.endsWith("\r\n\r\nping"), "the WebSocket is go2rtc's, both ways");
+  const cards = '{"type":"webrtc/offer","value":"v=0"}';
+  const theirs = '{"type":"webrtc","value":{"type":"offer","sdp":"v=0","ice_servers":[{"urls":["stun:192.168.1.66:3478"]}]}}';
+  const ws = await conversation(port, "/api/ws?src=urmet_cam_0", [frame(cards), frame(theirs), frame(cards)]);
+  assert.match(ws.got.toString("latin1"), /^HTTP\/1\.1 101 /);
+  assert.ok(ws.got.includes(GREETING), "go2rtc's messages reach the client as they came");
+  assert.ok(ws.closed, "the connection is closed at a message the card does not send");
+  await until(() => go2rtc.ws.over);
+  assert.ok(go2rtc.ws.over, "go2rtc's end of it too");
+  assert.deepEqual(framesIn(go2rtc.ws.got).map((f) => f.text), [cards], "go2rtc got the card's offer, and nothing from there on");
 
   const refused = await send(port, "PUT", "/api/streams?name=urmet_cam_0&src=rtsp%3A%2F%2F192.168.1.66%2Fx");
   assert.equal(refused.status, 403);
@@ -244,7 +428,7 @@ test("the API port passes on what may go on, as it came, and keeps the rest from
   // go2rtc decides about the Origin of a WebSocket as before: it gets the request's own headers.
   assert.deepEqual(go2rtc.asked, [
     "GET /api/streams",
-    "UPGRADE /api/ws?src=urmet_cam_0 origin=http://homeassistant.local:8123",
+    "UPGRADE /api/ws?src=urmet_cam_0 origin=http://homeassistant.local:8123 extensions=-",
   ]);
 });
 

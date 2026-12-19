@@ -111,7 +111,7 @@ static const RecvOps OPS = {
 
 /* The add-on's defaults: a call answered listen-only, as the app answers it. */
 static const RecvConfig CFG = {
-    .idle_ms = 10000, .keyframe_ms = 12000, .nudge_ms = 1000, .talk_call_ms = 20000, .talk_start_ms = 25000,
+    .setup_ms = 20000, .idle_ms = 10000, .keyframe_ms = 12000, .nudge_ms = 1000, .talk_call_ms = 20000, .talk_start_ms = 25000,
     .audio_retry_ms = 300, .audio_retry_log_ms = 10000, .audio_at_answer = 0,
 };
 #define CAM "rtsp://127.0.0.1:8554/cam"
@@ -205,6 +205,36 @@ static void call_watched(Rig *R) {
 }
 
 /* ---- the camera call --------------------------------------------------------------------------- */
+
+TEST(no_media) {
+  Rig R;
+  rig(&R, &CFG);
+  cmd(&R, "V " CAM);
+  CHECK(call(&R) == RC_ANSWER, "(the panel's call is answered)");
+  TOOK(&R, "source 1|CALL answered", "(and reported)");
+  run(&R, CFG.setup_ms);
+  TOOK(&R, "", "its media may take its time");
+  run(&R, 100);
+  TOOK(&R, "CALL hangup its media did not start|end|publish -|CALL over",
+       "a call whose media does not start is ended, and says why first");
+  CHECK(R.S.phase == RC_CALL_NONE, "the slot is free");
+
+  /* the next call has a wait of its own, and one whose media comes in time is kept */
+  CHECK(call(&R) == RC_ANSWER, "(the next call)");
+  run(&R, CFG.setup_ms - 1000);
+  media(&R);
+  run(&R, 2000);
+  TOOK(&R, "source 2|CALL answered|publish " CAM "|CALL live", "a call whose media starts in time is kept");
+
+  /* an announcement that waits on such a call is told */
+  rig(&R, &CFG);
+  cmd(&R, "T");
+  CHECK(call(&R) == RC_ANSWER, "(a call for an announcement)");
+  forget(&R);
+  run(&R, CFG.setup_ms + 100);
+  TOOK(&R, "CALL hangup its media did not start|end|publish -|TALK done 1|CALL over",
+       "the announcement waiting on it is over with it");
+}
 
 TEST(camera_call) {
   Rig R;
@@ -1510,6 +1540,7 @@ TEST(stop) {
 
 int main(void) {
   RUN(camera_call, "a camera call: answered, live, its picture, its end");
+  RUN(no_media, "a call whose media does not start is ended");
   RUN(one_call_at_a_time, "one call at a time");
   RUN(answered_open, "the microphone is held back at every call's start");
   RUN(viewer_changes, "V and K: where the camera goes");

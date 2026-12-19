@@ -153,18 +153,34 @@ static void on_global_state(LinphoneCore *lc, LinphoneGlobalState state, const c
  * answer, its end inside the hang-up). The core is not to be called from inside its own doing, so a
  * report is queued here and handed over when the core has returned (reports_in), each with the
  * call it is about: by then that may no longer be the call, or the ring. A text message is a report
- * like the others, so that its line stands where it came among theirs. */
+ * like the others, so that its line stands where it came among theirs.
+ *
+ * What comes from outside (a ring, a panel's call, a message: anyone can send a burst of them) is
+ * dropped once EV_MAX reports wait. What is said of the call in hand and of the held ring (its
+ * media, its end) never is: the queue grows for it. When it was dropped too, a lost end left the
+ * core holding a ring or a call that was gone, which declined every ring or camera call after it,
+ * and a lost media report left a call answered that never went live. */
 typedef enum { EV_RING, EV_CALL, EV_MEDIA, EV_OVER, EV_MESSAGE } EvType;
 typedef struct { EvType type; LinphoneCall *call; char *text; } Ev;
 #define EV_MAX 32
-static Ev g_ev[EV_MAX];
-static int g_evn = 0;
+static Ev *g_ev = NULL;
+static int g_evn = 0, g_evcap = 0;
 
 static void report(EvType type, LinphoneCall *call, char *text) {
-  if (g_evn == EV_MAX) {
-    rlog("[recv] %d reports are waiting: one more is dropped\n", EV_MAX);
+  if (type != EV_MEDIA && type != EV_OVER && g_evn >= EV_MAX) {
+    rlog("[recv] %d reports are waiting: one more from outside (a ring, a call or a message) is dropped\n", EV_MAX);
     free(text);
     return;
+  }
+  if (g_evn == g_evcap) {
+    const int cap = g_evcap ? 2 * g_evcap : 2 * EV_MAX;
+    Ev *more = realloc(g_ev, (size_t)cap * sizeof *more);
+    if (!more) {
+      rlog("[recv] no memory left for a report about the call -> exiting (the add-on starts the helper again)\n");
+      exit(1);
+    }
+    g_ev = more;
+    g_evcap = cap;
   }
   g_ev[g_evn].type = type;
   g_ev[g_evn].call = call ? linphone_call_ref(call) : NULL;
@@ -560,6 +576,9 @@ static RecvConfig config(void) {
   const char *idle = getenv("RECV_IDLE_SECONDS");
   const char *start = getenv("RECV_TALK_START_MS");
   RecvConfig c = {
+      /* A call's media starts inside its answer (answer_call); this is for one whose does not. As
+       * long as the 2Voice helper gives a call it placed (STREAMS_TIMEOUT_MS). */
+      .setup_ms = 20000,
       .idle_ms = (idle && atoll(idle) > 0 ? atoll(idle) : 10) * 1000,
       /* A keyframe is asked for about once a second until the tap has passed one on (needed when
        * two cameras stream at once: the panel does not reliably send a start-of-call IDR to each);

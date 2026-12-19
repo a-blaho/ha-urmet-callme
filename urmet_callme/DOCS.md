@@ -69,6 +69,10 @@ them again until the place answers`). Its door and gate buttons, its doorbells a
 appear when it does, without a restart. Its cameras come at the next start of the add-on: a camera's
 stream number is its place in the list the start makes, and the streams you use keep theirs.
 
+A place that is no longer in your account (removed in the app, say) is noticed at the next
+reconnect to Urmet: its entities then read *unavailable*. They are not removed, so the names and
+settings you gave them stay, and they work again if the place comes back.
+
 When the cloud refuses the login, the add-on does not try again, because it would only send the
 same login over and over. The log and the **Open Web UI** page say which it is and what to do:
 

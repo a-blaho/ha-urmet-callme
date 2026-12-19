@@ -79,12 +79,23 @@ test("an address on the internet is kept out of a line; one on the user's own ne
     ],
     ["Contact: <sip:cfw1@2a02:8308:a002:1f00::4c11:40000;transport=tls>", "Contact: <sip:cfw1@<public address>:40000;transport=tls>"],
     ["TLS connected [2a02:8308:a002:1f00::4c11]:40000", "TLS connected [<public address>]:40000"],
+    // An IPv4 address written as an IPv6 one, dotted and in hexadecimal (Python's ipaddress writes
+    // the latter), in every way its zeros can be written, also in capitals and with a port.
+    ["received=::ffff:203.0.113.7;rport", "received=::ffff:<public address>;rport"],
+    ["received=::ffff:cb00:7107;rport", "received=<public address>;rport"],
+    ["from [::FFFF:CB00:7107]:5061", "from [<public address>]:5061"],
+    ["from 0:0:0:0:0:ffff:cb00:7107 and ::0:ffff:c633:6414", "from <public address> and <public address>"],
+    ["rtp to ::ffff:cb00:7107:7078", "rtp to <public address>:7078"],
   ];
   for (const [text, fit] of cases) assert.equal(fitForLog(text), fit);
   for (const text of [
     "10.0.0.5, 172.16.0.1, 172.31.255.255, 192.168.1.10, 127.0.0.1, 169.254.1.1, 100.64.0.1",
     "from the Supervisor 172.30.32.2, listening on 0.0.0.0:8098, mDNS at 224.0.0.251",
     "fe80::1%eth0 and ::1",
+    // ...and the same rules for one written as an IPv6 address: 192.168.1.10, 127.0.0.1, 10.0.0.5
+    "::ffff:c0a8:010a, [::ffff:7f00:1]:5060, 0:0:0:0:0:ffff:a00:5",
+    // ...where the two groups after ffff are no whole address
+    "0:ffff:cb00:7107, 1::ffff:cb00:7107, ::ffff:cb00:7107:1:2",
     "liblinphone 5.2.0, the OID 1.3.6.1.4.1.311, 999.1.1.1",
     "2026-12-11T19:13:00.106Z, at 20:13:00, hardware aa:bb:cc:dd:ee:ff",
   ])

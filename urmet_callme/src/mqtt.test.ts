@@ -805,6 +805,28 @@ test("a place that only receives calls: what starts something there reads unavai
   );
 });
 
+test("a place a reconnect no longer lists reads unavailable, and keeps its entities until it is listed again", async () => {
+  const fake = new FakeMqtt();
+  const home = { id: "dev-1", name: "Home" };
+  const places: object[] = [home];
+  const { b } = bridge(fake, undefined, undefined, places);
+  await b.start(doors);
+  assert.equal(fake.held(PLACE_1), "online");
+  const configs = fake.published.filter((x) => x.topic.startsWith("homeassistant/")).length;
+
+  // The cloud's list at a reconnect has other places, not this one (callme.ts drops it): every
+  // command for it would be refused as an unknown place.
+  places.splice(0, 1, { id: "dev-9", name: "New" });
+  b.reportPlaces();
+  assert.equal(fake.held(PLACE_1), "offline");
+  assert.ok(fake.config("button", "urmet_dev_1_7_door"), "its entities stay");
+  assert.equal(fake.published.filter((x) => x.topic.startsWith("homeassistant/")).length, configs, "nothing is removed");
+  // ...and a later list that has it again brings it back.
+  places.splice(0, 1, home);
+  b.reportPlaces();
+  assert.equal(fake.held(PLACE_1), "online");
+});
+
 test("a 2Voice place that only receives calls can be acted on while it rings, and only then", async () => {
   const fake = new FakeMqtt();
   let ringing = false;

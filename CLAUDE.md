@@ -50,7 +50,7 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
 | `place.ts`, `ipercom.ts`, `doorbell.ts`, `stationDiscovery.ts` | the place model and `familyOf`, and what a place's own software version lets it be asked by message, as in the app (`offersActivations`, `twoVoiceDoorRequests`); the Ipercom gateway MESSAGE protocol (resolve, doors, activations, devices, open, activate, call/cancel and the place's answer to those, `placeAnswer`, which never throws: it is read where nothing waits for a rejection), whose door and activation requests also serve 1760 2Voice stations on new firmware (sent to the OUT account); per-place doorbell listeners; the phase-B place the cloud does not list (introduction, census, ring) |
 | `twoVoiceStation.ts` | 2Voice: one persistent `station` helper per place; door/gate/ready/announce and, with video, the camera on its single call |
 | `video.ts` | Ipercom camera service: shared account B, `recv`, one slot (`holder`) and one explicit call state (`requested` / `answered` / `live`); what a viewer asks (`view`), what the place answers (`readAnswer`), what recv reports (`onRecvLine`) |
-| `cameraPipeline.ts`, `go2rtc.ts`, `go2rtcGate.ts`, `helperProtocol.ts` | what a camera is to the rest of the add-on, whichever family serves it (`Camera`, `CameraService`: `video.ts` and `twoVoiceStation.ts` are both behind it); the one go2rtc and the one control endpoint for all of them (`CameraPipeline`, `controlHandler`), the check of the address a camera is published to, the FIFOs of announcements and the microphone, what a camera service does to the system (`HelperProcs`), the hardened go2rtc config (and, with `two_way_audio`, its backchannel source per stream), the helper stdin/stdout alphabet of both helpers; the API port, which is the add-on's filter in front of go2rtc's API, itself on a unix socket only (`refusal`, `startGate`) |
+| `cameraPipeline.ts`, `go2rtc.ts`, `go2rtcGate.ts`, `helperProtocol.ts` | what a camera is to the rest of the add-on, whichever family serves it (`Camera`, `CameraService`: `video.ts` and `twoVoiceStation.ts` are both behind it); the one go2rtc and the one control endpoint for all of them (`CameraPipeline`, `controlHandler`), the check of the address a camera is published to, the FIFOs of announcements and the microphone, what a camera service does to the system (`HelperProcs`), the hardened go2rtc config (and, with `two_way_audio`, its backchannel source per stream), the helper stdin/stdout alphabet of both helpers; the API port, which is the add-on's filter in front of go2rtc's API, itself on a unix socket only (`refusal`; what a WebSocket's client sends: `ClientFrames`; `startGate`) |
 | `announce.ts` | announcements (TTS or URL → talk FIFO), one at a time per helper, in the order they were asked for (`queueUp`); every clip is fetched here (an audio URL by `fetchAudio`, which refuses the host's own and Home Assistant's internal addresses at every hop) and piped to ffmpeg |
 | `mqtt.ts`, `micSwitch.ts` | MQTT discovery entities and command routing (`publishEntity`; a command is a message sent now, never one the broker kept), and whether anything can be started at a place right now (`reportPlaces`); what a viewer's microphone gets on an Ipercom call (the per-camera microphone switches themselves are held by the services, see the rule below) |
 | `util.ts`, `proc.ts`, `logger.ts`, `station.ts` | pure helpers (what went wrong, in words: `reasonOf`), child-process helpers (a media helper's start: `spawnHelper`, which catches its stdin's errors: a command written as a helper ends would otherwise end the add-on; what a child is given: `childEnv`; its output: `relayToLog`), logging, learned stations |
@@ -85,7 +85,9 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
 - **What a 2Voice call does is decided in `stationcore.h`, and only there.** Which call to place,
   which tone to send and when is a state machine that knows no liblinphone, no clock and no file;
   `station.c` is the rest: it queues what liblinphone reports (a report can come from inside what
-  the core has just asked for) and turns the core's ops into liblinphone calls. Nobody who works
+  the core has just asked for; a ring is dropped once 32 wait, a call's media or end never is: a
+  lost end left the core holding a call or a ring that was gone) and turns the core's ops into
+  liblinphone calls. Nobody who works
   on this add-on owns a station, so `test/stationcore_test.c` and `test/station_check.mjs` are all
   the testing this logic gets: a change to it goes into the core, with a test. What the core
   holds: presses and camera switches go out in the order they were asked for (a press opens the
@@ -103,14 +105,19 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
   ring, and the camera or a pre-warm never answers one. An answered ring is the visitor's call: like
   a camera call it is kept while its picture may still come (its keyframe window, anew at its media
   and for a viewer who comes back), where a camera call placed for the viewer's next try would not
-  be theirs; switching the microphone on is a use of the call, and with only a held ring it answers
+  be theirs; a viewer who comes back while a call with a picture is up gets that call's picture,
+  whatever ring is held beside it. The `4` that opens the entrance's sound counts only once the
+  call took it (one that was refused is tried again on that call, `audio_retry_ms`), and an
+  announcement's call that sends no digit (`announce_open_audio` off) does not stand in for the
+  `4` the camera or the microphone needs; switching the microphone on is a use of the call, and with only a held ring it answers
   the ring and does nothing else (no call is placed for it); an `M` that finds nothing to talk on
   lets nothing through. The viewer's voice is held back from
   the helper's start until an `M`: a helper started again is told nothing of the switch, which
   reads off by then, and its first call with sound (a press that answers a ring) would otherwise
   carry a microphone that was already on its way. It is held back again when a call ends (unless
-  the call is placed again for a camera switch, where the view goes on): the control plane's `Q`
-  comes later, after the camera's end has reached it. The core looks at the media threads' state
+  the call is placed again for a camera switch, where the view goes on, and again when that call
+  is given up, a ring having come meanwhile): the control plane's `Q` comes later, after the
+  camera's end has reached it. The core looks at the media threads' state
   itself, at every command and every tick (`ops->look`): handed a copy once a round, it took the
   keyframe of the call before for the first of a call whose media had just come up.
 - **A 2Voice station is learned as the legacy app learns it.** For an account whose devices the
@@ -123,12 +130,16 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
 - **What the camera helper does with a panel's call is decided in `recvcore.h`, and only there.**
   The same split as for 2Voice: the call, the held ring, an announcement, the viewer's microphone
   and who is watching are a state machine that knows no liblinphone, no clock and no file;
-  `recv.c` queues what liblinphone reports and turns the core's ops into liblinphone calls. A
+  `recv.c` queues what liblinphone reports (what comes from outside, a ring, a call or a message,
+  is dropped once 32 reports wait; what is said of the call in hand or the held ring, its media
+  and its end, never is) and turns the core's ops into liblinphone calls. A
   change to what the helper does goes into the core, with a test (`test/recvcore_test.c`); a
   change to how it does it is held by `test/recv_check.mjs`, which also runs the helper the way
   the add-on does with two-way audio (answered with its audio open, the microphone's sound checked
   at the panel's end). What the core holds: one call at a time (a second is declined: answering
-  it would put the first on hold at the panel, for minutes); the microphone is held back at the
+  it would put the first on hold at the panel, for minutes), and a call answered whose media has
+  not started in `setup_ms` (20 s) is ended, like the 2Voice helper's (`CALL hangup its media did
+  not start`): the control plane reuses a call in hand, and would wait on it again; the microphone is held back at the
   start of every call, whatever the call before left, and at its end; nothing of one call is left
   for the next (an announcement, a microphone's wish, a keyframe still to be asked for, the time
   nobody watched); no keyframe is asked for while the call's audio is being opened (the request
@@ -195,7 +206,9 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
   `video.ts`). Every entity that takes commands lists its place's availability beside the add-on's
   (`publishEntity` and `placeTopic` in `mqtt.ts`), and that is "offline" for such a place except
   while its 2Voice helper holds a ring (`reachable`): the ring the station makes itself is the one
-  call it can be had on, as on the app's screen for a call that comes in. The lists (entrances,
+  call it can be had on, as on the app's screen for a call that comes in. It is "offline" too for a
+  place a reconnect no longer finds in the cloud's list, whose entities stay (see the rule above)
+  and come back when the place is listed again. The lists (entrances,
   cameras) are still read at the start, so that the entities exist and are back when the cloud says
   otherwise, but the start does not depend on such a place's answer (`ipercomEntrances`: it gets
   the usual 15 s, and without one the place has no entrances and the start goes on; it is not asked
@@ -258,8 +271,9 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
   none; go2rtc asks again for a viewer whose picture was running), and the caller is not compared
   with the camera asked for (the app has an error for that and never raises it). `/call` is held
   until the outcome, so that the reason reaches the viewer through stream.sh and go2rtc, whose API
-  is open on the LAN: a `ViewResult`'s `why` is fixed words and the place's result, never an
-  error's message (that can name the gateway).
+  is open on the LAN: a `ViewResult`'s `why` is fixed words and the place's result as a number
+  (`placeAnswer`), never an error's message (that can name the gateway) nor text out of the reply
+  (where the log no longer knows a piece of an account name for one).
 - **A clip belongs to the call it was asked for.** An Ipercom announcement holds the one camera
   call (`TalkHold` in `video.ts`) from its request until recv says it is over or that call is
   gone, and when the hold ends the two that may still wait are told. recv: a `T` with no call up
@@ -348,7 +362,14 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
   (measured), where the card and the pages signal over `/api/ws`, on which `src` makes a viewer.
   An upgrade it passes on gets nothing of the client's through until go2rtc has switched over
   (`forwardUpgrade`): go2rtc 1.9.14 answers a handshake it refuses and then reads the connection on
-  as HTTP, so a request written behind the handshake reached the API unfiltered (measured).
+  as HTTP, so a request written behind the handshake reached the API unfiltered (measured). And
+  once it is open, what the client sends is read frame by frame (`ClientFrames`): a message goes
+  on only of a kind the card and the pages send (`webrtc/offer`, `webrtc/candidate`, `mse`, `mp4`,
+  `mjpeg`, `hls`), with text or nothing as its value, written anew (go2rtc's JSON reader takes a
+  name in any case and the last of two), and anything else closes the connection: go2rtc 1.9.14
+  takes an offer as JSON (`webrtc`) with ICE servers of the sender's choosing in it and sends them
+  STUN or TURN requests from this machine (measured), wherever they are. No extension is asked for
+  on the client's behalf (compression would hide the messages).
   RTSP listens on 127.0.0.1 only. Something new the card needs goes into `RULES`, with a test,
   never by opening the API; `go2rtc.ts`'s hardening (modules, `allow_paths`, exec) stays behind it.
 - **The login stays out of the log.** People post the log (DOCS.md asks for a `debug` one), so it
@@ -380,8 +401,8 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
   public address it sees the add-on at (`received=`, the add-on's own Contact) and list every phone
   on the account with the address it registered from and its push token. So `fitForLog` also
   replaces every public address (IPv4 outside the private and reserved ranges, IPv6 global
-  unicast, also with a port written right after it unbracketed, where the port's colon kept it
-  from being matched) and every push token (`pn-prid`, `pn-tok`: the add-on registers for no push,
+  unicast, an IPv4 written as IPv6 with `::ffff:` in either notation, also with a port written
+  right after it unbracketed, where the port's colon kept it from being matched) and every push token (`pn-prid`, `pn-tok`: the add-on registers for no push,
   so each is a phone's). Private addresses stay: they locate nothing, and a LAN problem is read
   from them. The SIP client writes an IPv6 address in brackets, as SIP has it (`hostPort`).
   go2rtc's lines do not pass the filter (see above); none has shown an address.

@@ -23,7 +23,9 @@
  *     call.
  *   - A picture starts at a keyframe. A panel does not always send one when a call starts, so
  *     one is asked for, once a second, until the relay has passed one on; a call that shows none
- *     in keyframe_ms is given up, so that go2rtc starts over with a new one.
+ *     in keyframe_ms is given up, so that go2rtc starts over with a new one. Its media starts inside
+ *     the answer (recv.c answer_call); a call whose media has not started in setup_ms is ended too,
+ *     so that what waits for it is told instead of waiting on a call that never runs.
  *   - The call's audio is opened the way the app opens it, with a re-INVITE. liblinphone refuses
  *     to send one while another request of ours is unanswered on the call, and a keyframe request
  *     is such a request (a SIP INFO): on a real panel the re-INVITE failed that way two times out
@@ -63,6 +65,7 @@ typedef enum { RC_CALL_NONE, RC_CALL_SETUP, RC_CALL_UP } RcCall;
 typedef enum { RC_DECLINE, RC_ANSWER, RC_ANSWER_OPEN } RcAnswer;
 
 typedef struct RecvConfig {
+  long long setup_ms;           /* a call answered whose media has not started by then is ended */
   long long idle_ms;            /* a call nobody took a packet of for this long is ended */
   long long keyframe_ms;        /* a call's picture may take this long to start */
   long long nudge_ms;           /* between two requests for a keyframe */
@@ -171,6 +174,7 @@ typedef struct Recv {
   int mic_muted;
 
   /* the picture */
+  long long setup_until_ms;    /* the media of the call answered is awaited until here (RC_CALL_SETUP) */
   long long keyframe_until_ms; /* the call's first keyframe is awaited until here (only of a call that is up) */
   long long nudged_ms;         /* the last request for one */
   int keyframe_for_viewer;     /* K: one is to be asked for, for the viewer who came */
@@ -275,6 +279,7 @@ static int rc_open_audio(Recv *R, const char *what, long long now) {
  * whatever the call before left behind: nobody may open a camera and find the microphone live. */
 static void rc_call_begins(Recv *R, int source) {
   R->phase = RC_CALL_SETUP;
+  R->setup_until_ms = 0; /* counted from the round that finds it answered (recv_tick) */
   R->call_source = source;
   R->ops->source(R->ctx, source);
   R->ops->expect_picture(R->ctx);
@@ -620,6 +625,21 @@ static void recv_tick(Recv *R, long long now) {
   const int talking = R->talk_want || R->in.talk_active || R->in.mic_active;
   if (R->in.drained_ms_ago >= 0 && now - R->in.drained_ms_ago > R->watch_ms) R->watch_ms = now - R->in.drained_ms_ago;
   if (talking) R->watch_ms = now;
+
+  /* A call that was answered and whose media has not started: ended once setup_ms is over, as the
+   * station's helper ends a call that does not come up. Its media starts inside the answer; left
+   * waiting, the call would hold the one slot for good, and a viewer who came back would wait on
+   * it again (the control plane reuses a call in hand). Counted from the first round that finds
+   * the call answered, at most one round after the answer. */
+  if (R->phase == RC_CALL_SETUP) {
+    if (!R->setup_until_ms) {
+      R->setup_until_ms = now + c->setup_ms;
+    } else if (now >= R->setup_until_ms) {
+      RC_SAY(R, "[recv] no media within %llds of the answer -> hanging up\nCALL hangup its media did not start\n",
+             c->setup_ms / 1000);
+      rc_end(R);
+    }
+  }
 
   /* An announcement or the microphone: the call's audio is opened once its media runs; again and
    * again until the re-INVITE has gone out (when a call cannot take one, the library says so, and

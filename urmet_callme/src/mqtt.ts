@@ -396,10 +396,13 @@ export class MqttBridge {
    *  for? Not at one that only receives calls (Place.receivesOnly), as the app offers nothing
    *  there. Unless it rings: the ring a 2Voice place makes is held by its helper, and a press, the
    *  camera or an announcement then gets that call (TwoVoiceStation.ringing), as on the app's
-   *  screen for a call that comes in. */
+   *  screen for a call that comes in. Nor at one the cloud no longer lists (a reconnect dropped it,
+   *  callme.ts): the session refuses every command for it, and its entities stay, unavailable,
+   *  until a restart or a reconnect that lists it again. */
   private reachable(placeId: string): boolean {
     const place = this.callme.places.find((p) => p.id === placeId);
-    return !place?.receivesOnly || !!this.twoVoice?.ringing(placeId);
+    if (!place) return false;
+    return !place.receivesOnly || !!this.twoVoice?.ringing(placeId);
   }
 
   /** Say of every place with commandable entities whether something can be started there
@@ -416,11 +419,12 @@ export class MqttBridge {
     const was = this.shown.get(placeId);
     if (was === on && !again) return;
     if (was !== on && (was !== undefined || !on)) {
-      const name = this.callme.places.find((p) => p.id === placeId)?.name ?? placeId;
+      const place = this.callme.places.find((p) => p.id === placeId);
+      const why = place ? "the place only receives calls" : "the cloud no longer lists the place";
       log.info(
         on
-          ? `${name}: its door, camera, announcement and activation entities are available`
-          : `${name}: its door, camera, announcement and activation entities are unavailable (the place only receives calls)`,
+          ? `${place?.name ?? placeId}: its door, camera, announcement and activation entities are available`
+          : `${place?.name ?? placeId}: its door, camera, announcement and activation entities are unavailable (${why})`,
       );
     }
     this.shown.set(placeId, on);

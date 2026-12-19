@@ -86,6 +86,7 @@ typedef struct StationConfig {
   long long redial_delay_ms; /* between a call's end and the next call to the station */
   long long swap_pause_ms;   /* after a '3': no door or gate tone and no further '3' (the app's 3 s) */
   long long tone_gap_ms;     /* from one tone to the next */
+  long long audio_retry_ms;  /* an open-audio digit the call did not take is tried again after this */
   long long idle_ms;         /* the camera stops when no viewer took its picture for this long */
   long long keyframe_ms;     /* a picture that is expected may take this long to start */
   long long nudge_ms;        /* between two requests for a keyframe */
@@ -191,7 +192,8 @@ typedef struct Station {
   /* the call's audio */
   StAudio audio;
   int audio_want;          /* open it on this call: the camera's, with the option for the entrance's sound */
-  long long audio_from_ms; /* ...not before this: a moment after the last '3' */
+  long long audio_from_ms; /* ...not before this: a moment after the last '3', or after a digit not taken */
+  int audio_failed;        /* the open-audio digit was not taken this often on this call */
   long long mic_until_ms;  /* the viewer's microphone wants it open until here */
   int mic_muted;
 
@@ -369,6 +371,16 @@ static void st_ring_call_over(Station *S) {
   ST_SAY(S, "RING gone\n");
 }
 
+/* The viewer's voice is held back until an M for a call to come: the view it was switched on for
+ * has ended. The control plane says so too (Q, once the camera's end has reached it), but a press
+ * that answers a ring before then would carry the voice that was meant for that view. */
+static void st_hold_voice(Station *S, const char *why) {
+  if (S->mic_muted) return;
+  S->mic_muted = 1;
+  S->ops->mic_mute(S->ctx, 1);
+  ST_SAY(S, "[station] microphone: %s -> discarding its audio\n", why);
+}
+
 /* The call is over: hung up here if it still was up, and let go of. What belonged to it goes with
  * it, and what still waited for it is told `why` it failed. Unless the call is one that is due
  * again already (a switch's, st_redial; a try that was declined): that one takes along what waits,
@@ -388,6 +400,7 @@ static void st_end_call(Station *S, long long now, const char *why) {
     st_ring_call_over(S);
   }
   S->audio = ST_AUDIO_CLOSED;
+  S->audio_failed = 0;
   S->tone_free_ms = S->swap_until_ms = S->audio_from_ms = 0; /* the next call's tones wait for nothing of this one's */
   S->warm_until_ms = 0;
   S->release = 0;
@@ -400,14 +413,7 @@ static void st_end_call(Station *S, long long now, const char *why) {
     return;
   }
   S->mic_until_ms = 0; /* the microphone's wish for open audio ends with its call */
-  /* ...and its voice is held back until an M for a call to come. The control plane says so too
-   * (Q, once the camera's end has reached it), but a press that answers a ring before then would
-   * carry the voice that was meant for the call that is over. */
-  if (!S->mic_muted) {
-    S->mic_muted = 1;
-    S->ops->mic_mute(S->ctx, 1);
-    ST_SAY(S, "[station] microphone: its call ended -> discarding its audio\n");
-  }
+  st_hold_voice(S, "its call ended"); /* ...and so does its voice */
   st_camera_off(S, "the call carrying the picture ended");
 }
 
@@ -491,14 +497,23 @@ static int st_call(Station *S, const char *what, int camera, long long now) {
 static void st_open_audio(Station *S, int talk, long long now) {
   char digit = talk ? S->cfg.talk_digit : '4';
   if (!digit) {
-    S->audio = ST_AUDIO_OPEN_NODIGIT; /* the microphone, which always needs the digit, may still send it */
+    S->audio = ST_AUDIO_OPEN_NODIGIT; /* the microphone or the camera, which need the digit, may still send it */
     ST_SAY(S, "[station] announce: no open-audio digit configured (sending none)\n");
     return;
   }
   if (now < S->tone_free_ms || now < S->audio_from_ms) return; /* at a later tick */
+  if (!st_tone(S, digit, now)) {
+    /* Not taken (the library sends no tone on a call without its sound up): the audio is still
+     * shut, and the digit is tried again in a while, on this call only. It never went out, so this
+     * sends nothing twice. Said once a call: it can keep failing for as long as the call lasts. */
+    S->audio_from_ms = now + S->cfg.audio_retry_ms;
+    if (!S->audio_failed++)
+      ST_SAY(S, "[station] open-audio DTMF '%c' sent -> FAILED; tried again every %lld ms on this call\n", digit,
+             S->cfg.audio_retry_ms);
+    return;
+  }
   S->audio = ST_AUDIO_OPEN;
-  int ok = st_tone(S, digit, now);
-  ST_SAY(S, "[station] open-audio DTMF '%c' sent -> %s\n", digit, ok ? "ok" : "FAILED");
+  ST_SAY(S, "[station] open-audio DTMF '%c' sent -> ok%s\n", digit, S->audio_failed ? " (after failing)" : "");
 }
 
 /* ---- the queue -------------------------------------------------------------------------------- */
@@ -671,11 +686,12 @@ static void station_call_ended(Station *S, long long now) {
 
 /* ---- the commands ----------------------------------------------------------------------------- */
 
-/* V <address>: the camera. On the held ring: its picture without answering it, as the app's
- * "view camera", while the phones keep ringing. On a call that is up and carries a picture (an
- * answered ring, a camera call, a cloud-listed station's door call): that call's, from its next
- * keyframe. On a sound-only call (a phase-B door call): that one ends and a camera call follows.
- * With no call: the camera call. Answered CAMERA ok, or CAMERA fail <why>. */
+/* V <address>: the camera. On a call that is up and carries a picture (an answered ring, a camera
+ * call, a cloud-listed station's door call): that call's, from its next keyframe, also while a ring
+ * is held beside it. Otherwise on the held ring: its picture without answering it, as the app's
+ * "view camera", while the phones keep ringing. On a sound-only call (a phase-B door call): that
+ * one ends and a camera call follows. With no call: the camera call. Answered CAMERA ok, or CAMERA
+ * fail <why>. */
 static void st_camera(Station *S, const char *arg, long long now) {
   char url[STATION_URL_MAX] = "";
   if (!arg || sscanf(arg, " %255s", url) < 1) {
@@ -686,6 +702,26 @@ static void st_camera(Station *S, const char *arg, long long now) {
   st_forget_viewer(S);          /* ...and whoever takes it from here on is this request's viewer */
   S->camera = ST_CAM_ON;
   S->cam_on_ring = 0;
+  /* The call that is up shows the station's camera, which is what was asked for: it is shown
+   * before a ring that is held beside it, which nothing takes up while that call lasts (nor does a
+   * press: st_answer_ring). Looked at the other way round, a ring that offers no picture failed a
+   * viewer that call had a picture for. */
+  const int up = S->phase == ST_CALL_UP;
+  if (S->phase != ST_CALL_NONE &&
+      (S->kind == ST_KIND_RING || S->kind == ST_KIND_CAMERA || S->ops->call_video(S->ctx, up))) {
+    ST_SAY(S, "[station] camera: showing the call already up (%s%s)\n",
+           S->kind == ST_KIND_RING ? "answered ring" : S->kind == ST_KIND_CAMERA ? "camera call" : "door call with video",
+           up ? "" : ", media not up yet");
+    if (up) {
+      st_expect_picture(S, now);
+      S->nudged_ms = now;
+      S->ops->keyframe(S->ctx, "for the camera joining a live call");
+    }
+    /* The entrance sound option is the camera's, whether its call was placed for it or taken over. */
+    if (S->cfg.audio_at_start) S->audio_want = 1;
+    ST_SAY(S, "CAMERA ok\n");
+    return;
+  }
   if (S->ring) {
     if (!S->ops->ring_video(S->ctx)) {
       st_camera_fail(S, "no video on the ring call");
@@ -710,22 +746,7 @@ static void st_camera(Station *S, const char *arg, long long now) {
     ST_SAY(S, "CAMERA ok\n");
     return;
   }
-  if (S->phase != ST_CALL_NONE) {
-    const int up = S->phase == ST_CALL_UP;
-    if (S->kind == ST_KIND_RING || S->kind == ST_KIND_CAMERA || S->ops->call_video(S->ctx, up)) {
-      ST_SAY(S, "[station] camera: showing the call already up (%s%s)\n",
-             S->kind == ST_KIND_RING ? "answered ring" : S->kind == ST_KIND_CAMERA ? "camera call" : "door call with video",
-             up ? "" : ", media not up yet");
-      if (up) {
-        st_expect_picture(S, now);
-        S->nudged_ms = now;
-        S->ops->keyframe(S->ctx, "for the camera joining a live call");
-      }
-      /* The entrance sound option is the camera's, whether its call was placed for it or taken over. */
-      if (S->cfg.audio_at_start) S->audio_want = 1;
-      ST_SAY(S, "CAMERA ok\n");
-      return;
-    }
+  if (S->phase != ST_CALL_NONE) { /* a sound-only call */
     S->camera = ST_CAM_WAITING; /* keeps the camera and where it goes through the call's end */
     if (S->in.talk_active || S->talk_waiting || S->queued > 0 || now < S->tone_free_ms) {
       /* The sound-only call is in use: an announcement rides it (ending the call would cut the
@@ -899,7 +920,11 @@ static void station_tick(Station *S, long long now) {
     if (why) {
       S->again = 0;
       st_waiters_fail(S, why);
-      S->mic_until_ms = 0; /* the microphone's wish for open audio was for the call that is not coming */
+      /* The microphone's wish for open audio was for the call that is not coming, and so was its
+       * voice: the end of the call before kept it for this one (st_end_call), and a press that
+       * answers the ring would carry it to the visitor. */
+      S->mic_until_ms = 0;
+      st_hold_voice(S, "the call it was kept for is not coming");
       if (S->camera != ST_CAM_OFF && !S->cam_on_ring) st_camera_fail(S, why);
     }
   }
@@ -915,9 +940,11 @@ static void station_tick(Station *S, long long now) {
   const int mic_wanted = now < S->mic_until_ms;
   const int talk = S->talk_waiting || S->in.talk_active;
   if (S->phase == ST_CALL_UP && !st_switch_waits(S)) {
-    /* The microphone always needs the digit: an announcement set up to send none left it unsent. */
-    if (mic_wanted && S->audio == ST_AUDIO_OPEN_NODIGIT) S->audio = ST_AUDIO_CLOSED;
-    if ((S->audio_want || talk || mic_wanted) && S->audio == ST_AUDIO_CLOSED) st_open_audio(S, talk && !mic_wanted, now);
+    /* The microphone and the entrance's sound for the camera always need the app's '4': an
+     * announcement set up to send no digit (announce_open_audio off) does not stand for it. */
+    const int needs_four = mic_wanted || S->audio_want;
+    if (needs_four && S->audio == ST_AUDIO_OPEN_NODIGIT) S->audio = ST_AUDIO_CLOSED;
+    if ((needs_four || talk) && S->audio == ST_AUDIO_CLOSED) st_open_audio(S, talk && !needs_four, now);
   }
   /* The presses and switches that wait: one, and the next when that one is out. */
   st_send_due(S, now);

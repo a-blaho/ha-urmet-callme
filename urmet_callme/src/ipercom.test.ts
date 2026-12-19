@@ -342,11 +342,7 @@ test("a place's answer to a camera request is read as the app reads it", () => {
   assert.equal(read({ type: "call_device_resp" }).outcome, "refused");
   assert.equal(read({ type: "call_device_resp", result: "0" }).outcome, "refused", "the app compares numbers");
   // An answer of another kind under the request's id is the app's own error, not an answer.
-  assert.deepEqual(read({ type: "open_door_resp", result: 0 }), {
-    outcome: "refused",
-    code: -1,
-    why: "an answer of another kind (open_door_resp)",
-  });
+  assert.deepEqual(read({ type: "open_door_resp", result: 0 }), { outcome: "refused", code: -1, why: "an answer of another kind" });
   assert.deepEqual(read(null), { outcome: "silence" });
   // Each request has its own answer.
   assert.deepEqual(placeAnswer("cancel_call_req", { type: "cancel_call_resp", result: 0 }), { outcome: "accepted" });
@@ -358,22 +354,40 @@ test("a reply whose type or result is an object or a list is a refusal, and neve
   // JSON, and String() and a template literal throw on it: toString is no function, valueOf gives
   // the object back.
   const odd = JSON.parse('{"toString": null}');
-  assert.deepEqual(read({ type: odd, result: 0 }), { outcome: "refused", code: -1, why: "an answer of another kind ({…})" });
-  assert.deepEqual(read({ type: ["call_device_resp"], result: 0 }), {
-    outcome: "refused",
-    code: -1,
-    why: "an answer of another kind ([…])",
-  });
-  assert.deepEqual(read({ type: "call_device_resp", result: odd }), { outcome: "refused", code: NaN, why: "result {…}" });
-  assert.deepEqual(read({ type: "call_device_resp", result: [4] }), { outcome: "refused", code: NaN, why: "result […]" });
-  assert.deepEqual(read({ type: "call_device_resp", result: null }), { outcome: "refused", code: 0, why: "result null" });
+  const noResult = { outcome: "refused", code: NaN, why: "an answer without a valid result" };
+  assert.deepEqual(read({ type: odd, result: 0 }), { outcome: "refused", code: -1, why: "an answer of another kind" });
+  assert.deepEqual(read({ type: ["call_device_resp"], result: 0 }), { outcome: "refused", code: -1, why: "an answer of another kind" });
+  assert.deepEqual(read({ type: "call_device_resp", result: odd }), noResult);
+  assert.deepEqual(read({ type: "call_device_resp", result: [4] }), noResult);
+  assert.deepEqual(read({ type: "call_device_resp", result: null }), noResult);
 
   // Through a camera request, whose answer is read where nothing waits for a rejection.
   let reply!: (r: unknown) => void;
   const { g } = gatewayOn(() => ({ status: 202, later: new Promise((r) => (reply = r)) }));
   const { answer } = await g.callDevice(CAMERA, place("1060"));
   reply(JSON.parse('{"type": "call_device_resp", "result": {"toString": null, "valueOf": null}}'));
-  assert.deepEqual(await answer, { outcome: "refused", code: NaN, why: "result {…}" });
+  assert.deepEqual(await answer, { outcome: "refused", code: NaN, why: "an answer without a valid result" });
+});
+
+test("the reason given for a refusal is fixed words and a number, never text out of the reply", () => {
+  // It reaches the camera's viewer through go2rtc, and the log, where a piece of an account's name
+  // cut out of a longer text is no longer recognised as one.
+  const read = (reply: unknown) => placeAnswer("call_device_req", reply);
+  const account = "sip:001ee01a2b3c@sip.urmet.com";
+  for (const reply of [
+    { type: account, result: 0 },
+    { type: "call_device_resp", result: account },
+    { type: "call_device_resp", result: "4" },
+    { type: "call_device_resp", result: 4.5 },
+    { type: "call_device_resp", result: 1e300 },
+    { type: "call_device_resp" },
+  ]) {
+    const a = read(reply);
+    assert.equal(a.outcome, "refused");
+    if (a.outcome !== "refused") continue;
+    assert.match(a.why, /^(an answer of another kind|an answer without a valid result)$/, JSON.stringify(reply));
+  }
+  assert.deepEqual(read({ type: "call_device_resp", result: -3 }), { outcome: "refused", code: -3, why: "result -3" });
 });
 
 test("a camera request is done when it is delivered, and its answer is read when it comes", async () => {

@@ -357,6 +357,36 @@ try {
     await recv.expect("RING gone");
   });
 
+  await step("a burst of messages in the round that ends the held ring: the ring's end is not lost among them", async () => {
+    const ring = await reg.invite("ringacct", RING_PANEL, panelOffer(media.audioPort, media.videoPort));
+    await recv.expect(`RING held ${RING_PANEL}`);
+    await until(() => ring.ringing(), 3000, "180 Ringing");
+    // Forty messages, which anyone can send to an account, and the ring's CANCEL behind them, in one
+    // piece on the ring's connection: the helper reads them in one round. What comes from outside
+    // fills the queue at 32 reports; the ring's end, the 41st, was dropped with the messages, and the
+    // helper then held a ring that was over and declined every ring after it.
+    const b = await reg.registered("ringacct");
+    b.socket.cork();
+    for (let i = 0; i < 40; i++)
+      reg.request(b.socket, "MESSAGE", b.contact, {
+        from: `<sip:gateway@${reg.name}>;tag=b${i}`,
+        to: `<sip:ringacct@${reg.name}>`,
+        callId: `burst${i}`,
+        cseq: 20,
+        body: `{"id":${1000 + i},"type":"x"}`,
+        type: "text/plain",
+      });
+    const given = ring.cancel(); // written before it first waits, behind the messages
+    b.socket.uncork();
+    await recv.expect("RING gone");
+    check((await given).status === 487, "the ring that was given up was not answered 487");
+    check(recv.lines.some((l) => l.includes("one more from outside")), "no message was dropped: the burst did not fill the queue");
+    const next = await reg.invite("ringacct", RING_PANEL, panelOffer(media.audioPort, media.videoPort));
+    await recv.expect(`RING held ${RING_PANEL}`); // nothing is left of the ring that was over
+    await next.cancel();
+    await recv.expect("RING gone");
+  });
+
   await step("a ring without a picture cannot be shown: E is answered RING dark, and the ring stays held", async () => {
     // The panel's offer without its video line.
     const soundOnly = panelOffer(media.audioPort, media.videoPort).split("\r\n").slice(0, 7).concat("").join("\r\n");

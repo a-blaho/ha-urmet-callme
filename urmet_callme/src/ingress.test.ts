@@ -55,33 +55,52 @@ function fetchPage(port: number, path = "/", method = "GET"): Promise<{ status: 
   });
 }
 
-/** Ask for a WebSocket as a player page does and, once the answer's headers are in, send `say`.
- *  Resolves with everything the server sent, when the connection is over. */
-function upgrade(port: number, say = "", path = "/api/ws?src=urmet_cam_0"): Promise<string> {
+/** go2rtc's first message on a WebSocket, as the stand-in sends it: a server's frame, unmasked
+ *  (in latin1, a byte to a character). */
+const GREETING = "\x81\x05hello";
+
+/** `text` as a client's WebSocket frame, masked (a short text). */
+function masked(text: string): Buffer {
+  const key = [0x12, 0x34, 0x56, 0x78];
+  const data = Buffer.from(text);
+  return Buffer.concat([Buffer.from([0x81, 0x80 | data.length, ...key]), Buffer.from(data.map((b, i) => b ^ key[i & 3]))]);
+}
+
+/** The text of `bytes`, which are one short text frame as a client sends it. */
+function unmasked(bytes: Buffer): string {
+  assert.equal(bytes[0], 0x81, "one text frame, whole");
+  assert.equal(bytes[1] & 0x80, 0x80, "masked, as a client's");
+  assert.equal(bytes.length, 6 + (bytes[1] & 0x7f), "and nothing else");
+  return Buffer.from(bytes.subarray(6).map((b, i) => b ^ bytes[2 + (i & 3)])).toString();
+}
+
+/** Ask for a WebSocket as a player page does and, once go2rtc has greeted, send `say` and leave.
+ *  Resolves with everything the server sent (latin1), when the connection is over. */
+function upgrade(port: number, say: Buffer | null = null, path = "/api/ws?src=urmet_cam_0"): Promise<string> {
   return new Promise((resolve) => {
     let got = "";
     let said = false;
     const socket = connect(port, HERE, () =>
       socket.write(`GET ${path} HTTP/1.1\r\nHost: panel\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`),
     );
-    socket.setEncoding("utf8");
+    socket.setEncoding("latin1");
     socket.on("data", (chunk) => {
       got += chunk;
-      if (!said && got.includes("\r\n\r\n")) {
-        said = true;
-        if (got.startsWith("HTTP/1.1 101 ")) socket.write(say);
-      }
-      if (said && got.startsWith("HTTP/1.1 101 ") && got.endsWith("\r\n\r\n" + say)) socket.end();
+      if (said || !got.startsWith("HTTP/1.1 101 ") || !got.includes(GREETING)) return;
+      said = true;
+      if (say) socket.write(say);
+      socket.end();
     });
     socket.on("error", () => undefined); // a dropped connection may be reset; "close" follows either way
     socket.on("close", () => resolve(got));
   });
 }
 
-/** What stands in for go2rtc: it answers a request with its path, echoes on a WebSocket, and
- *  keeps a list of what it was asked. */
-function go2rtcStandIn(): { server: Server; asked: string[] } {
+/** What stands in for go2rtc: it answers a request with its path, greets on a WebSocket and keeps
+ *  what it gets there (`ws`), and keeps a list of what it was asked. */
+function go2rtcStandIn(): { server: Server; asked: string[]; ws: Buffer[] } {
   const asked: string[] = [];
+  const ws: Buffer[] = [];
   const server = createServer((req, res) => {
     asked.push(`${req.method} ${req.url}`);
     res.writeHead(200, { "Content-Type": "text/plain" });
@@ -89,10 +108,12 @@ function go2rtcStandIn(): { server: Server; asked: string[] } {
   });
   server.on("upgrade", (req, socket) => {
     asked.push(`UPGRADE ${req.url}`);
-    socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
-    socket.pipe(socket);
+    socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n" + GREETING, "latin1");
+    socket.on("data", (chunk: Buffer) => ws.push(chunk));
+    socket.on("end", () => socket.end()); // the other end is gone (the server keeps its own side open until told)
+    socket.on("error", () => undefined);
   });
-  return { server, asked };
+  return { server, asked, ws };
 }
 
 test("the panel knows Home Assistant's proxy by its address: the Supervisor's, and no other", () => {
@@ -150,11 +171,20 @@ test("Home Assistant's proxy gets the notice, the blank page, or go2rtc's pages 
   const onPort = await listening(t, on.server);
   page = await fetchPage(onPort, "/api/streams?src=urmet_cam_0");
   assert.deepEqual([page.status, page.body], [200, "go2rtc answers /api/streams?src=urmet_cam_0"]);
-  const answer = await upgrade(onPort, "ping");
+  const mse = '{"type":"mse","value":"avc1.640029"}';
+  const answer = await upgrade(onPort, masked(mse));
   assert.match(answer, /^HTTP\/1\.1 101 /);
-  assert.ok(answer.endsWith("\r\n\r\nping"), "the WebSocket is go2rtc's, in both directions");
-  assert.deepEqual(go2rtc.asked, ["GET /api/streams?src=urmet_cam_0", "UPGRADE /api/ws?src=urmet_cam_0"]);
-  assert.deepEqual(seen, Array(5).fill(HERE), "every request and every WebSocket was asked about");
+  assert.ok(answer.endsWith(GREETING), "go2rtc's messages reach the viewer as they came");
+  assert.equal(unmasked(Buffer.concat(go2rtc.ws)), mse, "and a player's reach go2rtc");
+  const kept = Buffer.concat(go2rtc.ws).length;
+  await upgrade(onPort, masked('{"type":"webrtc","value":{"type":"offer","sdp":"v=0","ice_servers":[{"urls":["stun:10.0.0.9"]}]}}'));
+  assert.equal(Buffer.concat(go2rtc.ws).length, kept, "a message no player sends does not (the API port's own filter)");
+  assert.deepEqual(go2rtc.asked, [
+    "GET /api/streams?src=urmet_cam_0",
+    "UPGRADE /api/ws?src=urmet_cam_0",
+    "UPGRADE /api/ws?src=urmet_cam_0",
+  ]);
+  assert.deepEqual(seen, Array(6).fill(HERE), "every request and every WebSocket was asked about");
 });
 
 test("the panel shows go2rtc's pages through the API port's filter: it changes no stream either", async (t) => {
@@ -176,6 +206,6 @@ test("the panel shows go2rtc's pages through the API port's filter: it changes n
     const page = await fetchPage(port, path, method);
     assert.equal(page.status, 403, `${method} ${path}`);
   }
-  assert.match(await upgrade(port, "", "/api/ws?src=urmet_cam_0&dst=urmet_cam_0"), /^HTTP\/1\.1 403 /);
+  assert.match(await upgrade(port, null, "/api/ws?src=urmet_cam_0&dst=urmet_cam_0"), /^HTTP\/1\.1 403 /);
   assert.deepEqual(go2rtc.asked, ["GET /stream.html?src=urmet_cam_0&mode=webrtc", "GET /api/streams"]);
 });

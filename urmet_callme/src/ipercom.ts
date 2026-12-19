@@ -123,22 +123,22 @@ export type PlaceAnswer =
   | { outcome: "refused"; code: number; why: string }
   | { outcome: "silence" };
 
-/** A field of a reply as text, for the reason given. String() and a template literal call an object's
- *  toString, and `{"toString": null}` is JSON: they throw on it. An object or a list is shown as one. */
-const fieldText = (v: unknown, max: number): string =>
-  (v !== null && typeof v === "object" ? (Array.isArray(v) ? "[…]" : "{…}") : String(v)).slice(0, max);
-
 /** Read the reply to `typeReq` (null: none came). Never throws, whatever the reply holds: the
  *  answer to a camera request is read where nothing waits for a rejection (deviceCall, and
- *  video.ts readAnswer), and a throw there ended the add-on. */
+ *  video.ts readAnswer), and a throw there ended the add-on. The reason given is fixed words and
+ *  the result's number, never text taken from the reply: it reaches a camera's viewer through
+ *  go2rtc, whose API port is open on the LAN, and the log, where a piece of an account's name cut
+ *  out of a longer text is no longer recognised as one (logger.ts). */
 export function placeAnswer(typeReq: string, reply: any): PlaceAnswer {
   if (reply == null) return { outcome: "silence" };
   // The app takes a reply of another kind under this id for an error of its own, not for an answer.
-  if (reply.type !== typeReq.replace(/_req$/, "_resp"))
-    return { outcome: "refused", code: -1, why: `an answer of another kind (${fieldText(reply.type, 40)})` };
-  if (reply.result === 0) return { outcome: "accepted" };
-  const code = reply.result !== null && typeof reply.result === "object" ? NaN : Number(reply.result);
-  return { outcome: "refused", code, why: RESULT_MEANS[code] ?? `result ${fieldText(reply.result, 12)}` };
+  if (reply.type !== typeReq.replace(/_req$/, "_resp")) return { outcome: "refused", code: -1, why: "an answer of another kind" };
+  const code: unknown = reply.result;
+  if (code === 0) return { outcome: "accepted" };
+  // The app compares numbers: anything else is no result, and it is not shown.
+  if (typeof code !== "number" || !Number.isSafeInteger(code))
+    return { outcome: "refused", code: NaN, why: "an answer without a valid result" };
+  return { outcome: "refused", code, why: RESULT_MEANS[code] ?? `result ${code}` };
 }
 
 /** Options for a device (camera) call/cancel request. */

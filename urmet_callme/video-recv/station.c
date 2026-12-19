@@ -136,17 +136,32 @@ static void on_reg_state(LinphoneCore *lc, LinphoneProxyConfig *cfg,
  * loop, but also from inside what the core has just asked for (a ring's media comes up inside the
  * answer, a call's end inside the hang-up). The core is not to be called from inside its own
  * doing, so a report is queued here and handed over when the core has returned (reports_in),
- * each with the call it is about: by then that may no longer be the call, or the ring. */
+ * each with the call it is about: by then that may no longer be the call, or the ring.
+ *
+ * A ring (anyone can call the channel account, a burst of calls too) is dropped once EV_MAX reports
+ * wait. What is said of the call and of the held ring (its media, its end) never is: the queue
+ * grows for it. When it was dropped too, a lost end left the core holding a ring or a call that was
+ * gone, which declined every ring after it or kept every press waiting for a call that was over. */
 typedef enum { EV_RING, EV_MEDIA, EV_OVER } EvType;
 typedef struct { EvType type; LinphoneCall *call; } Ev;
 #define EV_MAX 32
-static Ev g_ev[EV_MAX];
-static int g_evn = 0;
+static Ev *g_ev = NULL;
+static int g_evn = 0, g_evcap = 0;
 
 static void report(EvType type, LinphoneCall *call) {
-  if (g_evn == EV_MAX) {
-    slog("[station] %d reports about calls are waiting: one more is dropped\n", EV_MAX);
+  if (type == EV_RING && g_evn >= EV_MAX) {
+    slog("[station] %d reports about calls are waiting: a ring is dropped\n", EV_MAX);
     return;
+  }
+  if (g_evn == g_evcap) {
+    const int cap = g_evcap ? 2 * g_evcap : 2 * EV_MAX;
+    Ev *more = realloc(g_ev, (size_t)cap * sizeof *more);
+    if (!more) {
+      slog("[station] no memory left for a report about the call -> exiting (the add-on starts the helper again)\n");
+      exit(1);
+    }
+    g_ev = more;
+    g_evcap = cap;
   }
   g_ev[g_evn].type = type;
   g_ev[g_evn].call = linphone_call_ref(call);
@@ -523,6 +538,9 @@ static StationConfig config_from_env(long long keepalive_ms) {
        * reported sent. liblinphone leaves 200 ms between the tones of a sequence of its own and
        * calls a tone 250 ms long when it describes one; 300 leaves room on both. */
       .tone_gap_ms = env_ms("STATION_TONE_GAP_MS", 300),
+      /* The '4' that opens the entrance's sound, when the call did not take it (liblinphone
+       * refused the tone: nothing went out), is tried again on that call after this. */
+      .audio_retry_ms = 1000,
       .idle_ms = env_ms("STATION_IDLE_SECONDS", 10) * 1000,
       .keyframe_ms = 12000,
       .nudge_ms = 1000,

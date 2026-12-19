@@ -9,6 +9,7 @@
 // station or ringing as its door (the other half is Urmet's server, which checks who calls). A
 // password is another matter: nothing here would catch one, so no line is ever handed a password, a
 // part of one, or a token made from one.
+import { isIPv6 } from "node:net";
 import { format } from "node:util";
 
 export type Level = "debug" | "info" | "warn" | "error";
@@ -99,6 +100,11 @@ const IPV4 = /(?<![\d.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?!\.?\d)/g;
 // it, without the brackets (`addr:40000`, as liblinphone writes a stream's address), is kept: on
 // its own it locates nothing, and its colon would otherwise keep the address from being matched.
 const IPV6 = /(?<![\da-f:])[23][\da-f]{3}(?::[\da-f]{0,4}){2,7}(?::(\d{1,5}))?(?![\da-f:])/gi;
+// An IPv4 address written as an IPv6 one in hexadecimal (::ffff:cb00:7107 is 203.0.113.7), as some
+// software writes what a dual-stack socket gives it: judged by the IPv4 rules (locatesNothing). The
+// dotted form, ::ffff:203.0.113.7, is the IPv4 pattern's. Only a whole address is one (isIPv6, on
+// what precedes the two groups); a port written right after it is kept, as above.
+const MAPPED_IPV4 = /(?<![\da-f:])([0:]*:ffff:)([\da-f]{1,4}):([\da-f]{1,4})(?::(\d{1,5}))?(?![\da-f:.])/gi;
 // A push token: RFC 8599's pn-prid, and pn-tok, the older Linphone form. The add-on registers for
 // no push, so every one in a line is a phone's.
 const PUSH_TOKEN = /(pn-(?:prid|tok)=)[^;>,\s"]+/gi;
@@ -137,6 +143,11 @@ export function fitForLog(text: string): string {
     .replace(IPV4, (ip: string, a: string, b: string, c: string, d: string) => {
       const noAddress = [a, b, c, d].some((n) => Number(n) > 255);
       return noAddress || locatesNothing(Number(a), Number(b)) ? ip : PUBLIC_ADDRESS_HIDDEN;
+    })
+    .replace(MAPPED_IPV4, (text: string, head: string, high: string, low: string, port?: string) => {
+      if (!isIPv6(`${head}${high}:${low}`)) return text;
+      const v4 = parseInt(high, 16);
+      return locatesNothing(v4 >> 8, v4 & 0xff) ? text : PUBLIC_ADDRESS_HIDDEN + (port ? `:${port}` : "");
     })
     .replace(IPV6, (_address: string, port?: string) => PUBLIC_ADDRESS_HIDDEN + (port ? `:${port}` : ""));
 }

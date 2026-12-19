@@ -129,7 +129,9 @@ from 1.6.0 on your station, please open an issue with a `debug` log.
 - **go2rtc's API is off the network.** Anyone on your LAN could replace or remove a camera's stream,
   push one into it, or have go2rtc fetch an address of their choosing from the host. go2rtc's API
   now answers the add-on alone, and the API port is the add-on's own filter (see *Before you
-  update*).
+  update*). On a camera's WebSocket only the messages the card and go2rtc's pages send go on:
+  go2rtc took an offer that named servers of the sender's choosing, and contacted them from the
+  host.
 - **The Web UI port answers Home Assistant only.** Its own port (`8098`) answered anyone on your LAN;
   it now serves Home Assistant's proxy only, as Home Assistant asks of such pages. The cameras stay
   watchable on your LAN through the API port, which the card needs.
@@ -139,7 +141,8 @@ from 1.6.0 on your station, please open an issue with a `debug` log.
 - **The log keeps your installation to itself.** It no longer has your login address (`<login>`),
   any part of a password, a request's token, the SIP accounts' names (`<channel account>`,
   `<OUT account>`, `<gateway account>`, `<instance account>`, `<camera account>`; a 2Voice
-  station's MAC however it is written), public addresses (`<public address>`) or your phones' push
+  station's MAC however it is written), public addresses (`<public address>`, also when written as
+  IPv6) or your phones' push
   tokens (`<push token>`), in the add-on's lines and the media helpers' alike. Addresses on your
   own network stay. A media helper that cannot be started no longer prints its account and
   password, and no longer ends the add-on. DOCS, "Before you post a log", says what a log still has.
@@ -202,11 +205,18 @@ panel and a station. The everyday paths are as they were. What changed on purpos
   waits for it to settle, and one pressed while the camera waits for its own call goes to that
   call. One that must call the station again while the station rings fails (`the station is
   ringing`) instead of hanging up the visitor, and while the call is placed again the viewer is not
-  taken for gone. Hanging up waits for a tone still going out.
+  taken for gone; your voice is then held back until you switch the microphone on again. Hanging up
+  waits for a tone still going out. The tone that opens the station's sound (`4`) counts only once
+  the call took it, and is tried again on that call if it did not; an announcement set not to open
+  the sound no longer keeps the camera's or the microphone's `4` back; and a camera opened while a
+  ring is held beside a call that is up shows that call.
 - **Ipercom:** the helper itself holds the microphone back at the start of every call; a ring or a
   call given up as it arrives is no longer reported; a panel's name is passed on as one plain word;
   and a doorbell ring nobody answers is kept for 60 s, as in the app, not 30 s, so its camera can
-  show it and answer it until then.
+  show it and answer it until then. A call whose sound and picture do not start within 20 s of its
+  answer is ended (`its media did not start`) instead of holding the camera.
+- **Both:** a burst of calls or messages can no longer make a helper lose the end of a call or a
+  ring, after which it declined every one that came later.
 
 ### Configuration
 
@@ -233,7 +243,10 @@ panel and a station. The everyday paths are as they were. What changed on purpos
 - The add-on's own IPv6 address is written in brackets in SIP messages, as SIP has it.
 - No delivery receipts to the gateway, as in the app.
 - The lists of entrances and activations are read as the app reads them: an answer of another kind
-  fails the read, and the log says why in words.
+  fails the read, and the log says why in words. A refusal's reason is shown in fixed words and
+  the result's number, never in text out of the answer.
+- A place the cloud no longer lists after a reconnect reads *unavailable*, and its entities stay,
+  with your names for them, until it is listed again; its buttons used to look available.
 - Documentation: the doorbell section's example no longer swallows the two paragraphs after it.
 
 ## 1.6.0

@@ -106,7 +106,7 @@ static const StationOps OPS = {
 static const StationConfig CFG = {
     .keepalive_ms = 2000, .prewarm_hold_ms = 15000, .setup_ms = 20000, .talk_start_ms = 25000,
     .switch_gap_ms = 1500, .redial_delay_ms = 2500, .swap_pause_ms = 3000, .tone_gap_ms = 300,
-    .idle_ms = 10000, .keyframe_ms = 12000, .nudge_ms = 1000, .switch_nudge_ms = 5000,
+    .audio_retry_ms = 1000, .idle_ms = 10000, .keyframe_ms = 12000, .nudge_ms = 1000, .switch_nudge_ms = 5000,
     .mic_wait_ms = 30000, .mic_linger_ms = 5000, .press_wait_ms = 30000, .cam_cycle = 4, .redial_tries = 3,
     .hold_rings = 1, .video = 1, .audio_at_start = 0, .talk_digit = '4',
 };
@@ -456,6 +456,40 @@ TEST(tone_not_sent) {
   media(&R);
   run(&R, 50);
   TOOK(&R, "place door|tone 1|RESULT 1 fail (DTMF not sent)", "a tone the call does not take is a failed press");
+
+  /* the open-audio digit the call does not take leaves the audio shut, and is tried again on that
+   * call: it never went out, so nothing goes out twice */
+  StationConfig c = CFG;
+  c.audio_at_start = 1;
+  rig(&R, &c);
+  R.tone_rc = -1;
+  view(&R, "rtsp://127.0.0.1:8554/cam");
+  media(&R);
+  run(&R, 50);
+  TOOK(&R, "publish rtsp://127.0.0.1:8554/cam|place camera|CAMERA ok|tone 4", "the camera's '4', which the call does not take");
+  CHECK(R.S.audio == ST_AUDIO_CLOSED, "the audio is not counted as open");
+  CHECK(strstr(R.last_log, "FAILED; tried again") != NULL, "the log says so");
+  run(&R, c.audio_retry_ms - 100);
+  TOOK(&R, "", "not before the pause is over");
+  run(&R, 100);
+  TOOK(&R, "tone 4", "then once more");
+  R.tone_rc = 0;
+  run(&R, c.audio_retry_ms);
+  TOOK(&R, "tone 4", "and again, and this one is taken");
+  CHECK(R.S.audio == ST_AUDIO_OPEN, "the audio is open from there");
+  run(&R, 5000);
+  TOOK(&R, "", "and that is the last");
+  /* ...and a '3' on a call whose '4' was not taken goes out as a tone: the station takes it */
+  rig(&R, &c);
+  R.tone_rc = -1;
+  view(&R, "rtsp://127.0.0.1:8554/cam");
+  media(&R);
+  run(&R, 50);
+  forget(&R);
+  R.tone_rc = 0;
+  cmd(&R, 'N');
+  run(&R, c.switch_gap_ms);
+  TOOK(&R, "tone 3|RESULT N ok", "the switch is a '3' on this call, not a call placed again");
 }
 
 TEST(hang_up) {
@@ -1023,6 +1057,19 @@ TEST(camera_on_a_ring) {
   view(&R, "rtsp://127.0.0.1:8554/cam");
   TOOK(&R, "RING held|publish rtsp://127.0.0.1:8554/cam|publish -|CAMERA fail no video on the ring call",
        "a ring that offers no picture is not shown");
+
+  /* a ring held beside a call that is up: the camera is that call's, whatever the ring offers */
+  rig(&R, &CFG);
+  camera_live(&R);
+  CHECK(ring(&R), "(a ring is held while the call is up)");
+  TOOK(&R, "RING held", "(said)");
+  R.ring_video = 0;
+  view(&R, "rtsp://127.0.0.1:8554/cam");
+  TOOK(&R, "publish rtsp://127.0.0.1:8554/cam|CAMERA ok", "a viewer who comes back gets the call's picture, not the ring's none");
+  R.ring_video = 1;
+  view(&R, "rtsp://127.0.0.1:8554/cam");
+  TOOK(&R, "publish rtsp://127.0.0.1:8554/cam|CAMERA ok", "nor the ring's picture");
+  CHECK(R.S.ring && !R.S.ring_early && !R.S.cam_on_ring, "the ring stays held, and untouched");
   rig(&R, &CFG);
   ring(&R);
   R.show_ok = 0;
@@ -1903,6 +1950,29 @@ TEST(entrance_sound) {
   TOOK(&R, "tone 3|RESULT N ok", "the '3' while the audio is closed");
   run(&R, c.switch_gap_ms);
   TOOK(&R, "tone 4", "then the audio");
+
+  /* an announcement set up to send no digit (announce_open_audio off) does not stand for the
+   * camera's '4': asked for before the camera call's media, or on a call the camera then takes over */
+  StationConfig quiet = c;
+  quiet.talk_digit = 0;
+  rig(&R, &quiet);
+  view(&R, "rtsp://127.0.0.1:8554/cam");
+  cmd(&R, 'T');
+  media(&R);
+  run(&R, 50);
+  TOOK(&R, "publish rtsp://127.0.0.1:8554/cam|place camera|CAMERA ok|tone 4", "the camera's '4' goes out all the same");
+  CHECK(R.S.audio == ST_AUDIO_OPEN, "and the audio is open, for both");
+  rig(&R, &quiet);
+  cmd(&R, 'T');
+  media(&R);
+  run(&R, 50);
+  TOOK(&R, "place door", "an announcement's call, no digit");
+  CHECK(R.S.audio == ST_AUDIO_OPEN_NODIGIT, "(counted as open without one)");
+  view(&R, "rtsp://127.0.0.1:8554/cam");
+  run(&R, 50);
+  TOOK(&R, "publish rtsp://127.0.0.1:8554/cam|CAMERA ok|tone 4", "the camera that takes the call over sends its '4'");
+  run(&R, 3000);
+  TOOK(&R, "", "once");
 }
 
 TEST(microphone) {
@@ -2067,6 +2137,19 @@ TEST(microphone) {
   CHECK(R.S.again && R.S.phase == ST_CALL_NONE, "the call is ended, to be placed again for the switch");
   CHECK(R.muted == 0, "and the voice stays passed on for it");
   forget(&R);
+  /* ...until that call turns out not to come: the station rings meanwhile, and no call is placed
+   * into a ring. A press that answers the ring before the control plane's Q would carry the voice. */
+  ring(&R);
+  run(&R, open.redial_delay_ms + 50);
+  CHECK(!R.S.again && R.S.phase == ST_CALL_NONE, "(the call is not placed)");
+  CHECK(R.muted == 1, "the voice is held back then");
+  forget(&R);
+  cmd(&R, '1');
+  media(&R);
+  R.in.mic_active = 1;
+  run(&R, 50);
+  TOOK(&R, "answer|tone 1|RESULT 1 ok", "a press answers the ring");
+  CHECK(R.muted == 1, "and carries none of the voice");
 }
 
 /* ---- the whole table: a door press in every state --------------------------------------------- */
