@@ -5,6 +5,8 @@ import { createServer, request, Server } from "node:http";
 import { AddressInfo, connect, createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { cardMessage, ClientFrames, gateServer, OWN_STREAM, refusal, startGate } from "./go2rtcGate.js";
 
 const ask = (method: string, url: string, headers: Record<string, string> = {}, websocket = false) =>
@@ -397,6 +399,27 @@ test("a client's frames are read as WebSocket has them: whole, in pieces, in fra
   assert.equal(refusals.length, 1, "a frame of 4 GB is refused from its header, before anything of it is kept");
 });
 
+
+test("a message in pieces holds its bytes, never its count of pieces: empty pieces without end cost nothing", () => {
+  // An empty piece costs a client six bytes on the wire; the list the pieces went into held some 200
+  // bytes for each, without end.
+  setFlagsFromString("--expose-gc");
+  const gc = runInNewContext("gc") as () => void;
+  const passed: Buffer[] = [];
+  const refused: string[] = [];
+  const frames = new ClientFrames((f) => void passed.push(f), (why) => void refused.push(why));
+  frames.push(frame("", { fin: false }));
+  const pieces = Buffer.concat(Array.from({ length: 100000 }, () => frame("", { opcode: 0x0, fin: false })));
+  gc();
+  const before = process.memoryUsage().heapUsed;
+  for (let i = 0; i < 3; i++) frames.push(pieces);
+  gc();
+  const held = process.memoryUsage().heapUsed - before;
+  assert.ok(held < 8 * 1024 * 1024, `300000 empty pieces hold ${(held / 1048576).toFixed(1)} MB`);
+  frames.push(frame('{"type":"mse"}', { opcode: 0x0 }));
+  assert.deepEqual(refused, []);
+  assert.deepEqual(passed.flatMap((f) => framesIn(f).map((x) => x.text)), ['{"type":"mse"}']);
+});
 test("the API port passes on what may go on, as it came, and keeps the rest from go2rtc", async (t) => {
   const go2rtc = await go2rtcStandIn(t);
   const port = await listening(t, gateServer(go2rtc.path));
@@ -497,15 +520,24 @@ test("the API port says so while go2rtc is not up", async (t) => {
   assert.equal(await upgrade(port, "/api/ws?src=urmet_cam_0"), "", "a WebSocket has nobody to go to");
 });
 
-test("a taken API port is tried again until it is free, and served then", async (t) => {
+test("a taken API port is tried again until it is free, and served then, with a line for each", async (t) => {
+  const lines: string[] = [];
+  for (const out of ["log", "warn", "error"] as const) t.mock.method(console, out, (line: string) => void lines.push(line));
   const go2rtc = await go2rtcStandIn(t);
   // Someone else holds the port first.
   const squatter = createServer((_req, res) => res.end("someone else"));
   const port = await new Promise<number>((resolve) => squatter.listen(0, () => resolve((squatter.address() as AddressInfo).port)));
-  const gate = startGate(port, go2rtc.path, 50);
-  t.after(() => gate.stop());
-  await new Promise((r) => setTimeout(r, 120));
+  const gate = startGate(port, go2rtc.path, 10);
+  t.after(() => {
+    gate.stop();
+    if (squatter.listening) squatter.close();
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  const early = gate.server.listenerCount("listening");
+  await new Promise((r) => setTimeout(r, 250)); // some twenty tries more
   assert.equal((await send(port, "GET", "/api/streams")).body, "someone else");
+  // listen() keeps the callback it is given while the port is taken: one a try gathered.
+  assert.equal(gate.server.listenerCount("listening"), early);
   await new Promise<void>((resolve) => squatter.close(() => resolve()));
   // The next try takes it.
   let page = { status: 0, body: "" };
@@ -514,6 +546,8 @@ test("a taken API port is tried again until it is free, and served then", async 
     page = await send(port, "GET", "/api/streams").catch(() => page);
   }
   assert.equal(page.body, "go2rtc answers /api/streams for homeassistant.local:1984");
+  assert.equal(lines.filter((l) => l.includes("cannot be served")).length, 1);
+  assert.equal(lines.filter((l) => l.includes("is free again")).length, 1);
 });
 
 test("a connection the listening API port could not take does not make it listen again", async (t) => {

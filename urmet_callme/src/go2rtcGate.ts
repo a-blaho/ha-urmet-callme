@@ -177,10 +177,13 @@ function clientFrame(text: string): Buffer {
 /** The client's side of an open /api/ws, read frame by frame. A message the card or the pages
  *  could have sent goes on (`pass`), written anew (cardMessage); a ping, a pong or a close goes on
  *  as it came; anything else (another kind of message, a binary one, a frame out of shape, an
- *  extension nobody agreed on) ends the connection (`refuse`), and nothing after it is read. */
+ *  extension nobody agreed on) ends the connection (`refuse`), and nothing after it is read. A
+ *  message in pieces is put together in one buffer, grown as it fills, so that what it holds is its
+ *  bytes and never its count of pieces: a client may send empty pieces without end, and a list of
+ *  them grew with every one, at six bytes a piece on the wire. */
 export class ClientFrames {
   private buffered: Buffer = Buffer.alloc(0);
-  private parts: Buffer[] = []; // the text message being put together from its frames
+  private message: Buffer = Buffer.alloc(0); // the text message being put together: its first `size` bytes
   private size = 0;
   private open = false; // a message has begun and not ended
   private over = false;
@@ -253,12 +256,18 @@ export class ClientFrames {
     } else {
       return "a frame of a kind WebSocket does not have";
     }
-    this.size += f.payload.length;
-    if (this.size > WS_MESSAGE_MAX) return "a message too long";
-    this.parts.push(f.payload);
+    const size = this.size + f.payload.length;
+    if (size > WS_MESSAGE_MAX) return "a message too long";
+    if (size > this.message.length) {
+      const grown = Buffer.allocUnsafe(Math.min(WS_MESSAGE_MAX, Math.max(size, 2 * this.message.length, 1024)));
+      this.message.copy(grown, 0, 0, this.size);
+      this.message = grown;
+    }
+    f.payload.copy(this.message, this.size);
+    this.size = size;
     if (!f.fin) return undefined;
-    const message = cardMessage(Buffer.concat(this.parts));
-    this.parts = [];
+    const message = cardMessage(this.message.subarray(0, this.size));
+    this.message = Buffer.alloc(0);
     this.size = 0;
     this.open = false;
     if ("why" in message) return message.why;
@@ -409,11 +418,13 @@ export function startGate(
   let failed = false;
   let untaken = 0;
   let retry: NodeJS.Timeout | undefined;
-  const open = () => {
-    server.listen(port, () => {
-      if (failed) log.info(`API port :${port} is free again: the cameras are served there`);
-    });
-  };
+  // One listener for every try: listen() keeps the callback it is given when the port is taken, so
+  // a port taken for long gathered one a try (Node warned of a leak past ten) and as many lines that
+  // it was free again.
+  server.on("listening", () => {
+    if (failed) log.info(`API port :${port} is free again: the cameras are served there`);
+  });
+  const open = () => server.listen(port);
   server.on("connection", () => {
     if (!untaken) return;
     log.info(`API port :${port} takes connections again (${untaken} could not be taken)`);

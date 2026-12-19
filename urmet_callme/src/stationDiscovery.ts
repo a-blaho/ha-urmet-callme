@@ -91,10 +91,11 @@ export class StationDiscovery {
     if (!place) return;
     sip.onIntroduction = ({ mac, name }) => {
       // The station (OUTGOING) account is the MAC written with underscores, same value the door/video
-      // paths key the `mac` header on. It stays out of the log from this line on, as the station's.
+      // paths key the `mac` header on. It stays out of the log from this line on, as the station's:
+      // the line shows it as it is kept (a name the log keeps as written is matched only so).
       const user = mac ? mac.replace(/:/g, "_") : "";
       if (user) keepAccountOutOfLogs(user, "<OUT account>");
-      log.info(`introduction_resp: mac=${mac || "(none)"} name=${name || "(none)"} (place ${place.id})`);
+      log.info(`introduction_resp: mac=${user || "(none)"} name=${name || "(none)"} (place ${place.id})`);
       if (user) this.setStation(place, user, "introduction");
       if (name && name !== place.name) {
         log.info(`place ${place.id} name: "${place.name}" -> "${name}"`);

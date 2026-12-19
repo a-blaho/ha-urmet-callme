@@ -46,32 +46,60 @@ export function keepLoginOutOfLogs(address: string): void {
   login = runs.length > 1 ? new RegExp(runs.join("(?:%[0-9a-f]{2}|[^a-z0-9\\s])+"), "gi") : undefined;
 }
 
-// The add-on's SIP accounts, by name, with what stands in a line where the name was.
+// The add-on's SIP accounts, by name, with what stands in a line where the name was: the names the
+// pattern holds, and the latest of those it has no room for (see keepAccountOutOfLogs).
 const accounts = new Map<string, string>();
 let accountNames: RegExp | undefined;
 let accountLabels: string[] = [];
+let asWritten: Array<[name: string, label: string]> = [];
+// How many names each label has stood for: the next one gets the next number.
+const labelled = new Map<string, number>();
 
 /** A station's account is its MAC (00_1E_E0_03_38_F8), which travels written in other ways too: with
  *  colons in a `mac` header, without separators at the end of an instance id. */
 const MAC_NAME = /^(?:[0-9a-f]{2}[_:-]?){5}[0-9a-f]{2}$/i;
+const pattern = (n: string) =>
+  MAC_NAME.test(n) ? n.replace(/[_:-]/g, "").match(/../g)!.join("[_:-]?") : n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** How many names the pattern holds, and how long one of them may be. A real installation has a few
+ *  dozen, none longer than the cloud's own (`cfwunique_<address>_<expiry>`, an address being at most
+ *  254 characters); but any MESSAGE can name one (an introduction's `mac`, a `sip_address`), as long
+ *  as the message and as many as are sent. In Node 22 a pattern of 1000 names takes 4 ms a line and
+ *  one of 3000, 44 ms; and V8 refuses patterns past limits of its own (`Regular expression too
+ *  large`; one name of 50000 characters beside two of the add-on's was refused): that throw ended the
+ *  add-on wherever a line was being written, and at every start for a station, whose name is kept
+ *  (stationDiscovery.ts). */
+const PATTERN_NAMES = 256;
+const PATTERN_NAME_LENGTH = 512;
+/** How many of the names the pattern does not hold are kept out of the log: the latest, replaced as
+ *  they are written. */
+const AS_WRITTEN = 8;
 
 /** Keep a SIP account's name out of every line from now on; `label` stands where it was (as
  *  `<camera account>`). A name of fewer than 6 characters is no account the cloud makes, and masking
  *  a short word wherever it stands would point at it. A name kept already keeps its first label, and
  *  a second name with the same label gets it numbered (`<… 2>`): a log still shows that a station
- *  was replaced, or that two places' accounts differ. */
+ *  was replaced, or that two places' accounts differ. A name the pattern has no room for (too long,
+ *  one too many, or one V8 refuses) is replaced as it is written, and only the latest AS_WRITTEN of
+ *  those are; nothing here throws. */
 export function keepAccountOutOfLogs(name: string, label: string): void {
-  if (name.length < 6 || accounts.has(name)) return;
-  const taken = new Set(accounts.values());
-  let shown = label;
-  for (let i = 2; taken.has(shown); i++) shown = label.replace(/>?$/, ` ${i}>`);
-  accounts.set(name, shown);
-  // The longest first: an account whose name holds another's is replaced whole.
-  const names = [...accounts.keys()].sort((a, b) => b.length - a.length);
-  const pattern = (n: string) =>
-    MAC_NAME.test(n) ? n.replace(/[_:-]/g, "").match(/../g)!.join("[_:-]?") : n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  accountNames = new RegExp(`(?<![a-z0-9])(?:${names.map((n) => `(${pattern(n)})`).join("|")})(?![a-z0-9])`, "gi");
-  accountLabels = names.map((n) => accounts.get(n)!);
+  if (name.length < 6 || accounts.has(name) || asWritten.some(([n]) => n === name)) return;
+  const count = (labelled.get(label) ?? 0) + 1;
+  labelled.set(label, count);
+  const shown = count === 1 ? label : label.replace(/>?$/, ` ${count}>`);
+  if (accounts.size < PATTERN_NAMES && name.length <= PATTERN_NAME_LENGTH) {
+    // The longest first: an account whose name holds another's is replaced whole.
+    const names = [...accounts.keys(), name].sort((a, b) => b.length - a.length);
+    try {
+      accountNames = new RegExp(`(?<![a-z0-9])(?:${names.map((n) => `(${pattern(n)})`).join("|")})(?![a-z0-9])`, "gi");
+      accounts.set(name, shown);
+      accountLabels = names.map((n) => accounts.get(n)!);
+      return;
+    } catch {
+      // refused by V8 (see PATTERN_NAMES): replaced as written, below
+    }
+  }
+  asWritten = [[name, shown] as [string, string], ...asWritten].slice(0, AS_WRITTEN);
 }
 
 /** An Ipercom place's gateway, where its requests go: the place names it in its answer to
@@ -134,9 +162,10 @@ export function fitForLog(text: string): string {
     const after = text[m.index + m[0].length];
     if (after === "@" || after === '"') keepAccountOutOfLogs(m[2], GATEWAY_LABEL);
   }
-  const named = accountNames
-    ? text.replace(accountNames, (...m: unknown[]) => accountLabels[(m.slice(1, 1 + accountLabels.length) as (string | undefined)[]).findIndex((g) => g !== undefined)])
-    : text;
+  let named = text;
+  for (const [name, shown] of asWritten) named = named.split(name).join(shown); // first: a long one whole
+  if (accountNames)
+    named = named.replace(accountNames, (...m: unknown[]) => accountLabels[(m.slice(1, 1 + accountLabels.length) as (string | undefined)[]).findIndex((g) => g !== undefined)]);
   return (login ? named.replace(login, LOGIN_HIDDEN) : named)
     .replace(GATEWAY_FIELD, `$1${GATEWAY_LABEL}`) // what no name kept covers: cut short, or short
     .replace(PUSH_TOKEN, `$1${PUSH_TOKEN_HIDDEN}`)

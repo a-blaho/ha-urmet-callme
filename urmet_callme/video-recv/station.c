@@ -138,23 +138,22 @@ static void on_reg_state(LinphoneCore *lc, LinphoneProxyConfig *cfg,
  * doing, so a report is queued here and handed over when the core has returned (reports_in),
  * each with the call it is about: by then that may no longer be the call, or the ring.
  *
- * A ring (anyone can call the channel account, a burst of calls too) is dropped once EV_MAX reports
- * wait. What is said of the call and of the held ring (its media, its end) never is: the queue
- * grows for it. When it was dropped too, a lost end left the core holding a ring or a call that was
- * gone, which declined every ring after it or kept every press waiting for a call that was over. */
+ * Nothing is dropped: the queue grows as it needs to. What comes from outside is a ring (anyone can
+ * call the channel account, a burst of calls too), and the library holds at most max_calls calls at
+ * a time (10, its default) and turns away every call past those itself (busy). A ring dropped here
+ * once 32 waited was left ringing, out of the core's sight, until its inc_timeout, where the core
+ * declines every ring it does not hold; and a call's end dropped with them left the core holding a
+ * ring or a call that was gone, which declined every ring after it or kept every press waiting for
+ * a call that was over. */
 typedef enum { EV_RING, EV_MEDIA, EV_OVER } EvType;
 typedef struct { EvType type; LinphoneCall *call; } Ev;
-#define EV_MAX 32
+#define EV_FIRST 64 /* reports the queue has room for at first */
 static Ev *g_ev = NULL;
 static int g_evn = 0, g_evcap = 0;
 
 static void report(EvType type, LinphoneCall *call) {
-  if (type == EV_RING && g_evn >= EV_MAX) {
-    slog("[station] %d reports about calls are waiting: a ring is dropped\n", EV_MAX);
-    return;
-  }
   if (g_evn == g_evcap) {
-    const int cap = g_evcap ? 2 * g_evcap : 2 * EV_MAX;
+    const int cap = g_evcap ? 2 * g_evcap : EV_FIRST;
     Ev *more = realloc(g_ev, (size_t)cap * sizeof *more);
     if (!more) {
       slog("[station] no memory left for a report about the call -> exiting (the add-on starts the helper again)\n");

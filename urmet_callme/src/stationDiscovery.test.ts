@@ -155,6 +155,28 @@ test("a station that rings while none is known is kept out of the log before the
   assert.doesNotMatch(written, /55[_:]?66[_:]?77/i);
 });
 
+test("a station's name of any length is taken and kept out of the log, from an introduction and from an earlier run", (t) => {
+  // Anyone can send the account a MESSAGE, as long as MAX_BODY. A name of some 60000 characters made
+  // the log's pattern of names one that V8 refuses: the throw came out of the SIP handler and ended
+  // the add-on, and, the station being kept, it came again at every start.
+  const logged = t.mock.method(console, "log", () => {});
+  const mac = Array.from({ length: 20000 }, (_, i) => (i % 256).toString(16).padStart(2, "0")).join(":");
+  const { d } = discovery();
+  const p = d.synthesize(REALM);
+  const sip = new FakeSip();
+  d.attach(sip);
+  sip.onIntroduction?.({ mac, name: "" });
+  assert.equal(p.outgoingUser, mac.replace(/:/g, "_"));
+  const earlier = `ff${p.outgoingUser.slice(2)}`; // another such name, kept by an earlier run
+  assert.equal(discovery({ [p.id]: earlier }).d.synthesize(REALM).outgoingUser, earlier);
+  const written = logged.mock.calls.map((c) => String(c.arguments[0]));
+  const introduced = written.find((l) => l.includes("introduction_resp")) ?? "";
+  assert.match(introduced, /introduction_resp: mac=<OUT account[ \d]*> name=\(none\)/);
+  const restored = written.find((l) => l.includes("restored learned station")) ?? "";
+  assert.match(restored, /restored learned station <OUT account[ \d]*> for place/);
+  assert.ok(written.every((l) => l.length < 1000), "a line holds the station's name");
+});
+
 test("introduce(): a request that cannot be sent, and a census without a device: no station yet, and nothing thrown", async () => {
   const { d, kept, learned } = discovery();
   const p = d.synthesize(REALM);

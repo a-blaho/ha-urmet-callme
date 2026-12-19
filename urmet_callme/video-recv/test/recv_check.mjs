@@ -12,7 +12,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Helper, Media, Registrar, Viewer, panelOffer, pause, readSdp, stationAnswer, until } from "./standin.mjs";
+import { Call, Helper, Media, Registrar, Viewer, panelOffer, pause, readSdp, stationAnswer, until } from "./standin.mjs";
 
 const [recvPath, certPath, keyPath] = process.argv.slice(2);
 if (!keyPath) {
@@ -380,10 +380,38 @@ try {
     b.socket.uncork();
     await recv.expect("RING gone");
     check((await given).status === 487, "the ring that was given up was not answered 487");
-    check(recv.lines.some((l) => l.includes("one more from outside")), "no message was dropped: the burst did not fill the queue");
+    check(recv.lines.some((l) => l.includes("a message is dropped")), "no message was dropped: the burst did not fill the queue");
     const next = await reg.invite("ringacct", RING_PANEL, panelOffer(media.audioPort, media.videoPort));
     await recv.expect(`RING held ${RING_PANEL}`); // nothing is left of the ring that was over
     await next.cancel();
+    await recv.expect("RING gone");
+  });
+
+  await step("a burst of messages and a ring behind it in one round: the messages past the queue are dropped, the ring is not", async () => {
+    // Dropped with the messages, the ring was left ringing, the core knowing nothing of it, until its
+    // inc_timeout (60 s). liblinphone holds at most ten calls and turns away the rest itself, so a
+    // ring or a call is never dropped here: the core answers or declines it.
+    const b = await reg.registered("ringacct");
+    const ring = new Call(reg, { socket: b.socket, account: "ringacct", panel: RING_PANEL, contact: b.contact, sdp: panelOffer(media.audioPort, media.videoPort) });
+    reg.calls.set(ring.callId, ring);
+    const from = recv.lines.length;
+    b.socket.cork();
+    for (let i = 0; i < 40; i++)
+      reg.request(b.socket, "MESSAGE", b.contact, {
+        from: `<sip:gateway@${reg.name}>;tag=c${i}`,
+        to: `<sip:ringacct@${reg.name}>`,
+        callId: `burstring${i}`,
+        cseq: 20,
+        body: `{"id":${2000 + i},"type":"x"}`,
+        type: "text/plain",
+      });
+    ring.start(); // the INVITE, written behind the messages in the same piece
+    b.socket.uncork();
+    await recv.expect(`RING held ${RING_PANEL}`);
+    await until(() => ring.ringing(), 3000, "180 Ringing");
+    check(recv.lines.slice(from).some((l) => l.includes("a message is dropped")), "no message was dropped: the burst did not fill the queue");
+    const res = await ring.cancel();
+    check(res.status === 487, `the ring that was given up was answered ${res.status}`);
     await recv.expect("RING gone");
   });
 

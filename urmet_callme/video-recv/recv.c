@@ -155,11 +155,14 @@ static void on_global_state(LinphoneCore *lc, LinphoneGlobalState state, const c
  * call it is about: by then that may no longer be the call, or the ring. A text message is a report
  * like the others, so that its line stands where it came among theirs.
  *
- * What comes from outside (a ring, a panel's call, a message: anyone can send a burst of them) is
- * dropped once EV_MAX reports wait. What is said of the call in hand and of the held ring (its
- * media, its end) never is: the queue grows for it. When it was dropped too, a lost end left the
- * core holding a ring or a call that was gone, which declined every ring or camera call after it,
- * and a lost media report left a call answered that never went live. */
+ * A message (anyone can send an account a burst of them) is dropped once EV_MAX reports wait. A ring
+ * or a panel's call never is: the library holds at most max_calls calls at a time (10, its default)
+ * and turns away every call past those itself (busy), so they cannot pile up, and one dropped here
+ * was left ringing, out of the core's sight, until its inc_timeout, where the core is what answers
+ * or declines a call. Nor is what is said of the call in hand and of the held ring (its media, its
+ * end): when that was dropped, a lost end left the core holding a ring or a call that was gone,
+ * which declined every ring or camera call after it, and a lost media report left a call answered
+ * that never went live. The queue grows for all of these. */
 typedef enum { EV_RING, EV_CALL, EV_MEDIA, EV_OVER, EV_MESSAGE } EvType;
 typedef struct { EvType type; LinphoneCall *call; char *text; } Ev;
 #define EV_MAX 32
@@ -167,8 +170,8 @@ static Ev *g_ev = NULL;
 static int g_evn = 0, g_evcap = 0;
 
 static void report(EvType type, LinphoneCall *call, char *text) {
-  if (type != EV_MEDIA && type != EV_OVER && g_evn >= EV_MAX) {
-    rlog("[recv] %d reports are waiting: one more from outside (a ring, a call or a message) is dropped\n", EV_MAX);
+  if (type == EV_MESSAGE && g_evn >= EV_MAX) {
+    rlog("[recv] %d reports are waiting: a message is dropped\n", EV_MAX);
     free(text);
     return;
   }

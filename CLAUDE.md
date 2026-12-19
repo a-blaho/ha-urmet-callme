@@ -85,9 +85,10 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
 - **What a 2Voice call does is decided in `stationcore.h`, and only there.** Which call to place,
   which tone to send and when is a state machine that knows no liblinphone, no clock and no file;
   `station.c` is the rest: it queues what liblinphone reports (a report can come from inside what
-  the core has just asked for; a ring is dropped once 32 wait, a call's media or end never is: a
-  lost end left the core holding a call or a ring that was gone) and turns the core's ops into
-  liblinphone calls. Nobody who works
+  the core has just asked for; none is dropped: liblinphone holds at most ten calls and turns away
+  the rest itself, a ring dropped was left ringing out of the core's sight, and a lost end left the
+  core holding a call or a ring that was gone) and turns the core's ops into liblinphone calls.
+  Nobody who works
   on this add-on owns a station, so `test/stationcore_test.c` and `test/station_check.mjs` are all
   the testing this logic gets: a change to it goes into the core, with a test. What the core
   holds: presses and camera switches go out in the order they were asked for (a press opens the
@@ -130,9 +131,10 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
 - **What the camera helper does with a panel's call is decided in `recvcore.h`, and only there.**
   The same split as for 2Voice: the call, the held ring, an announcement, the viewer's microphone
   and who is watching are a state machine that knows no liblinphone, no clock and no file;
-  `recv.c` queues what liblinphone reports (what comes from outside, a ring, a call or a message,
-  is dropped once 32 reports wait; what is said of the call in hand or the held ring, its media
-  and its end, never is) and turns the core's ops into liblinphone calls. A
+  `recv.c` queues what liblinphone reports (a message is dropped once 32 reports wait; a ring, a
+  call, and what is said of the call in hand or the held ring, its media and its end, never are:
+  liblinphone holds at most ten calls and turns away the rest itself, and a ring or a call dropped
+  was left ringing out of the core's sight) and turns the core's ops into liblinphone calls. A
   change to what the helper does goes into the core, with a test (`test/recvcore_test.c`); a
   change to how it does it is held by `test/recv_check.mjs`, which also runs the helper the way
   the add-on does with two-way audio (answered with its audio open, the microphone's sound checked
@@ -368,8 +370,9 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
   `mjpeg`, `hls`), with text or nothing as its value, written anew (go2rtc's JSON reader takes a
   name in any case and the last of two), and anything else closes the connection: go2rtc 1.9.14
   takes an offer as JSON (`webrtc`) with ICE servers of the sender's choosing in it and sends them
-  STUN or TURN requests from this machine (measured), wherever they are. No extension is asked for
-  on the client's behalf (compression would hide the messages).
+  STUN or TURN requests from this machine (measured), wherever they are. A message in pieces holds
+  its bytes and never its count of pieces: a client may send empty pieces without end. No extension
+  is asked for on the client's behalf (compression would hide the messages).
   RTSP listens on 127.0.0.1 only. Something new the card needs goes into `RULES`, with a test,
   never by opening the API; `go2rtc.ts`'s hardening (modules, `allow_paths`, exec) stays behind it.
 - **The login stays out of the log.** People post the log (DOCS.md asks for a `debug` one), so it
@@ -397,6 +400,11 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
   query (`shownUrl`, `announce.ts`): a signed address has its key there.
   An Ipercom gateway is named in the place's answer (`sip_address`), which `debug` writes before the
   add-on reads it, so `fitForLog` learns that name from the field itself, in the line that has it.
+  Any MESSAGE can name a station or a gateway, as long as the message and as many as are sent, so
+  the filter's pattern holds 256 names of at most 512 characters, the latest eight past it are
+  replaced as they are written, and `keepAccountOutOfLogs` never throws: V8 refuses a pattern past
+  limits of its own, and the throw ended the add-on wherever a line was written (and at every start
+  for a station, which is kept).
 - **A posted log locates nobody.** The registrar's replies, which `debug` writes whole, name the
   public address it sees the add-on at (`received=`, the add-on's own Contact) and list every phone
   on the account with the address it registered from and its push token. So `fitForLog` also
