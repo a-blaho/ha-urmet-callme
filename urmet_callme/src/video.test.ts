@@ -1047,3 +1047,36 @@ test("the control endpoint: what stream.sh and talk.sh are told", async () => {
   await h.say("CALL answered", "CALL live");
   assert.deepEqual(await asked, { code: 200, body: "ok" });
 });
+
+// ---- a recv whose start throws ---------------------------------------------------------------------
+
+test("start(): a recv whose start throws is a failed start in the log, never a throw; one the camera account cannot start is not tried again", async (t) => {
+  // Node throws at the start for an argument it cannot hand on (a NUL, or one too long): the throw
+  // came out of start() and ended the add-on, at every start, the cloud's account being the same.
+  const warned = t.mock.method(console, "warn", () => {});
+  const h = harness();
+  h.procs.spawn = (_command, args) => {
+    throw Object.assign(new TypeError(`The argument 'args[1]' must be a string without null bytes. Received '${args[1]}'`), {
+      code: "ERR_INVALID_ARG_VALUE",
+    });
+  };
+  assert.equal(await h.svc.start(), true); // the cameras are there; no call reaches them
+  await sleep(40); // several respawn delays
+  assert.equal(h.procs.spawns.length, 0);
+  const lines = warned.mock.calls.map((c) => String(c.arguments[0]));
+  assert.ok(lines.some((l) => l.includes("recv could not be started (ERR_INVALID_ARG_VALUE): not with the camera account")), lines.join("\n"));
+  assert.ok(lines.every((l) => !l.includes("campw") && !l.includes("null bytes")), "Node's message, with the password, is not shown");
+
+  // Any other failure is tried again like a recv that went.
+  const again = harness();
+  const real = again.procs.spawn.bind(again.procs);
+  let refusals = 1;
+  again.procs.spawn = (command, args, env) => {
+    if (refusals-- > 0) throw Object.assign(new Error("spawn ENOMEM"), { code: "ENOMEM" });
+    return real(command, args, env);
+  };
+  assert.equal(await again.svc.start(), true);
+  await sleep(40);
+  assert.equal(again.procs.spawns.length, 1);
+  assert.deepEqual(again.recv().args, ["cfwunique_cam1", "campw"]);
+});

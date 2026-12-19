@@ -67,16 +67,34 @@
  */
 #include <stdarg.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/time.h>
 #include <time.h>
 
 /* Timestamped log line. The control plane stamps every line and liblinphone stamps its own, so without
  * a stamp here the order of "audio started", "first keyframe" and "viewer attached" could not be told
- * from a user's log. Everything goes to STDOUT ([atap]/[tap]/[pub] included), so lines stay in order.
- * Several threads log (the main loop, the media tickers, the publisher's sender), and the control
- * plane reads machine lines (tell(), below) from the same stream: the stamp and the text go out
- * under stdout's lock, so no other thread's line can land between them. */
+ * from a user's log. Every line of the helper's own goes to STDOUT ([atap]/[tap]/[pub] included), so
+ * lines stay in order; liblinphone's go to stderr (lpcommon.h lp_log_line). Several threads log (the
+ * main loop, the media tickers, the publisher's sender), and the control plane reads machine lines
+ * (tell(), below) from the same stream: the stamp and the text go out under stdout's lock, so no
+ * other thread's line can land between them.
+ *
+ * A log line is one line, whatever its arguments carry. Some carry what the far end sent (a call's
+ * or a registration's `message`, a refusal's reason phrase), and belle-sip takes a bare line feed
+ * in a reason phrase (measured): what followed it was a line of its own on stdout, where the
+ * control plane reads the machine lines, and a station's `x\nRESULT 1 ok\ny` answered a press that
+ * had failed. Every line break in it is a space; the line ends where the log call ends it (each
+ * ends its format with the one line feed), cut short past the buffer. */
 static void rlog(const char *fmt, ...) {
+  char text[4096] = "";
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(text, sizeof text, fmt, ap);
+  va_end(ap);
+  size_t n = strlen(text);
+  if (n && text[n - 1] == '\n') text[--n] = '\0';
+  for (size_t i = 0; i < n; i++)
+    if (text[i] == '\n' || text[i] == '\r') text[i] = ' ';
   struct timeval tv;
   gettimeofday(&tv, NULL);
   struct tm tm;
@@ -84,11 +102,7 @@ static void rlog(const char *fmt, ...) {
   char when[24];
   strftime(when, sizeof when, "%Y-%m-%dT%H:%M:%S", &tm);
   flockfile(stdout);
-  printf("%s.%03dZ ", when, (int)(tv.tv_usec / 1000));
-  va_list ap;
-  va_start(ap, fmt);
-  vprintf(fmt, ap);
-  va_end(ap);
+  printf("%s.%03dZ %s\n", when, (int)(tv.tv_usec / 1000), text);
   fflush(stdout);
   funlockfile(stdout);
 }
@@ -689,6 +703,7 @@ static void serve(Recv *R) {
 }
 
 int main(int argc, char **argv) {
+  lp_log_to_stderr(); /* first: the library's lines go to stderr, never among the machine lines */
   if (argc < 3) {
     fprintf(stderr,
             "usage: %s <B-username> <B-password>\n"

@@ -53,16 +53,30 @@
  */
 #include <stdarg.h>
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 
+/* A log line is one line, whatever its arguments carry. Some carry what the far end sent (a call's
+ * or a registration's `message`, a refusal's reason phrase), and belle-sip takes a bare line feed
+ * in a reason phrase (measured): what followed it was a line of its own on stdout, where the
+ * control plane reads the machine lines, and a station's `x\nRESULT 1 ok\ny` answered a press that
+ * had failed. Every line break in it is a space; the line ends where the log call ends it (each
+ * ends its format with the one line feed), cut short past the buffer. */
 static void slog(const char *fmt, ...) {
+  char text[4096] = "";
   va_list ap;
   va_start(ap, fmt);
+  vsnprintf(text, sizeof text, fmt, ap);
+  va_end(ap);
+  size_t n = strlen(text);
+  if (n && text[n - 1] == '\n') text[--n] = '\0';
+  for (size_t i = 0; i < n; i++)
+    if (text[i] == '\n' || text[i] == '\r') text[i] = ' ';
   flockfile(stdout); /* several threads log; a line and its flush stay together */
-  vprintf(fmt, ap);
+  fputs(text, stdout);
+  fputc('\n', stdout);
   fflush(stdout);
   funlockfile(stdout);
-  va_end(ap);
 }
 #define TAP_LOG slog
 #include "lpcommon.h"
@@ -616,6 +630,7 @@ static void serve(Station *S) {
 }
 
 int main(int argc, char **argv) {
+  lp_log_to_stderr(); /* first: the library's lines go to stderr, never among the machine lines */
   if (argc < 4) {
     fprintf(stderr,
             "usage: %s <in-username> <in-password> <out-sip-uri>\n"

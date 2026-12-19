@@ -861,9 +861,19 @@ export class Viewer {
 
 // ---- the helper -----------------------------------------------------------------------------------
 
+/** Every helper started here, for what holds of all of them. */
+export const helpers = [];
+
+/** A line of liblinphone's own, as bctoolbox writes one (lpcommon.h lp_log_line writes the same). */
+const LIBRARY_LINE = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}:\d{3} \S+-(?:debug|trace|message|warning|error|fatal)-/;
+/** The one the library writes at its load, before main() can say where: fixed words, nothing from
+ *  outside in them. */
+const AT_LOAD = "belle-sip-warning-There is no object pool created in thread";
+
 /** A helper process: its standard output and error line by line, its standard input for commands. */
 export class Helper {
   constructor(path, args, env, { echo = false } = {}) {
+    helpers.push(this);
     this.lines = [];
     this.cursor = 0;
     this.exit = null;
@@ -912,6 +922,13 @@ export class Helper {
       }
       await pause(15);
     }
+  }
+
+  /** liblinphone's own lines on its standard output, where the control plane reads the machine lines:
+   *  they go to its standard error (lpcommon.h lp_log_to_stderr), the one at the library's load
+   *  apart. */
+  libraryLines() {
+    return this.lines.filter((l) => LIBRARY_LINE.test(l) && !l.includes(AT_LOAD));
   }
 
   /** Did a matching line appear since the last expect()? (Does not move the cursor.) */

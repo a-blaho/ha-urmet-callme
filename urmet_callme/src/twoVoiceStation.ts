@@ -19,8 +19,8 @@ import { realProcs, type Camera, type CameraService, type HelperProcs, type View
 import { micFifo } from "./go2rtc.js";
 import { cameraCommand, HelperCommand, parseHelperLine } from "./helperProtocol.js";
 import { isDebug, logger } from "./logger.js";
-import { childEnv, waitForExit, whenGone, type HelperChild } from "./proc.js";
-import { sanitize, stationHelperUuid } from "./util.js";
+import { childEnv, startFailure, waitForExit, whenGone, type HelperChild } from "./proc.js";
+import { reasonOf, sanitize, stationHelperUuid } from "./util.js";
 
 const log = logger("2voice");
 
@@ -199,7 +199,7 @@ export class TwoVoiceStation implements CameraService {
     const h = this.helpers.get(placeId);
     if (!h || !h.place.outgoingUser) return;
     if (h.child && h.outUri === h.place.outgoingUri) return;
-    void this.restart(placeId, "its station changed");
+    this.restartInBackground(placeId, "its station changed");
   }
 
   /** After a reconnect re-read the places (callme.connect updates them in place): a helper took its
@@ -219,9 +219,9 @@ export class TwoVoiceStation implements CameraService {
         h.inPw !== h.place.incomingPw ||
         h.outUri !== h.place.outgoingUri
       )
-        void this.restart(placeId, "its account or station changed");
+        this.restartInBackground(placeId, "its account or station changed");
       else if (h.receivesOnly !== h.place.receivesOnly)
-        void this.restart(
+        this.restartInBackground(
           placeId,
           h.place.receivesOnly ? "the cloud now lists it as one that only receives calls" : "it can be called again",
         );
@@ -269,6 +269,12 @@ export class TwoVoiceStation implements CameraService {
     if (!this.stopping) this.spawn(placeId);
   }
 
+  /** restart() for a caller that does not wait for it: a failure is a line in the log, where an
+   *  unhandled rejection would end the add-on. */
+  private restartInBackground(placeId: string, why: string): void {
+    this.restart(placeId, why).catch((e) => log.warn(`2Voice helper for ${placeId} was not restarted (${reasonOf(e)})`));
+  }
+
   private spawn(placeId: string): void {
     if (this.stopping) return;
     const h = this.helpers.get(placeId);
@@ -293,7 +299,7 @@ export class TwoVoiceStation implements CameraService {
     } catch {
       /* the helper falls back to a default dir */
     }
-    const child = this.procs.spawn("station", [p.incomingUser, p.incomingPw, outUri], childEnv({
+    const env = childEnv({
       SIP_REALM: this.realm,
       STATION_DATA_DIR: dataDir,
       STATION_KEEPALIVE_MS: String(this.opts.keepaliveMs),
@@ -317,7 +323,25 @@ export class TwoVoiceStation implements CameraService {
       // then places none, and serves the ring the station makes as it does any other.
       ...(p.receivesOnly ? { STATION_RECEIVES_ONLY: "1" } : {}),
       ...(isDebug() ? { STATION_DEBUG: "1" } : {}),
-    }));
+    });
+    let child: HelperChild;
+    try {
+      child = this.procs.spawn("station", [p.incomingUser, p.incomingPw, outUri], env);
+    } catch (e) {
+      // A start that throws leaves no helper, and what asks for one is told so. Node throws for an
+      // argument it cannot hand on (startFailure): no try passes with these values, so the next comes
+      // with a station learned anew or the account read again (stationLearned, placesRefreshed). Any
+      // other is tried again like a helper that went. The throw ended the add-on, and at every start
+      // for a station that is kept (stationDiscovery.ts).
+      const failed = startFailure(e);
+      if (!failed.again) {
+        log.warn(`2Voice helper [${p.id}] ${failed.why}: not with this account and station, tried with the next`);
+        return;
+      }
+      log.warn(`2Voice helper [${p.id}] ${failed.why}; trying again in ${this.t.respawnMs}ms`);
+      if (!this.stopping) setTimeout(() => this.spawn(placeId), this.t.respawnMs);
+      return;
+    }
     h.child = child;
     h.outUri = outUri;
     h.inUser = p.incomingUser;

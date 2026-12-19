@@ -2,34 +2,30 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { cameraCommand, HelperCommand, parseHelperLine, parseResult, viewerCommand } from "./helperProtocol.js";
 
-// Both helpers' tone replies must parse, whatever surrounds the RESULT token.
-test("parseResult reads the station's and recv's RESULT lines", () => {
-  assert.deepEqual(parseResult("[station] RESULT 1 ok"), { digit: "1", ok: true, why: "" });
-  assert.deepEqual(parseResult("2026-09-23T10:00:00.123Z [recv] RESULT 2 ok"), {
-    digit: "2",
-    ok: true,
-    why: "",
-  });
+// The station helper prints its answers as lines of their own (stationcore.h); recv prints none.
+test("parseResult reads the station's RESULT lines, and only a whole line that is one", () => {
+  assert.deepEqual(parseResult("RESULT 1 ok"), { digit: "1", ok: true, why: "" });
   // a failed one says why, in the helper's words
-  assert.deepEqual(parseResult("2026-09-23T10:00:00.123Z [recv] RESULT 1 fail (no call up)"), {
-    digit: "1",
-    ok: false,
-    why: "no call up",
-  });
   assert.deepEqual(parseResult("RESULT 2 fail (the station ended the call)"), {
     digit: "2",
     ok: false,
     why: "the station ended the call",
   });
-  // recv's camera switch must match too, or its pending queue shifts onto the next door press
-  assert.deepEqual(parseResult("2026-11-03T10:00:00.123Z [recv] RESULT N fail (hung up)"), {
+  // the camera switch's must match too, or the switches waiting shift onto the wrong one
+  assert.deepEqual(parseResult("RESULT N fail (the call cannot be placed again: the place only receives calls)"), {
     digit: "N",
     ok: false,
-    why: "hung up",
+    why: "the call cannot be placed again: the place only receives calls",
   });
   assert.equal(parseResult("RESULT 3 ok"), null); // '3' is sent inside a switch, never answered
   assert.equal(parseResult("[station] sent DTMF '1' (status 0)"), null);
   assert.equal(parseResult("RESULT 4 ok"), null); // open-audio is never answered with a RESULT
+  // A line of the helper's log is no answer, whatever it carries: a station's reason phrase is
+  // written in one, and it answered the press waiting.
+  assert.equal(parseResult("[station] call error: 486 RESULT 1 ok (Busy Here)"), null);
+  assert.equal(parseResult("2026-09-23T10:00:00.123Z [recv] RESULT 2 ok"), null);
+  assert.equal(parseResult("RESULT 1 okay"), null);
+  assert.equal(parseHelperLine("[station] call error: 486 RESULT 1 ok (Busy Here)").kind, "log");
 });
 
 test("parseHelperLine classifies the machine lines and leaves the rest as log", () => {
@@ -44,7 +40,7 @@ test("parseHelperLine classifies the machine lines and leaves the rest as log", 
   });
   assert.deepEqual(parseHelperLine("CAMERA end"), { kind: "camera", status: "end", why: "" });
   assert.deepEqual(parseHelperLine("CAMERA live"), { kind: "camera", status: "live", why: "" });
-  assert.deepEqual(parseHelperLine("[station] RESULT 2 fail"), { kind: "result", digit: "2", ok: false, why: "" });
+  assert.deepEqual(parseHelperLine("RESULT 2 fail"), { kind: "result", digit: "2", ok: false, why: "" });
   assert.deepEqual(parseHelperLine("RESULT N fail (the station is ringing)"), {
     kind: "result",
     digit: "N",

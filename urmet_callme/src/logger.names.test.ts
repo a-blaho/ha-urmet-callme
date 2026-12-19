@@ -18,11 +18,14 @@ test("a name the pattern cannot hold is kept out of a line all the same, and not
     fitForLog("To: <sip:CFWUNIQUE_someone_example_com_1799999999@sip.urmet.com>; mac: 00:1e:e0:03:38:f8"),
     "To: <sip:<instance account>@sip.urmet.com>; mac: <OUT account>",
   );
-  // A gateway's name learned from the field that names it, as long as a body: no throw either.
+  // A gateway's name as long as a body, in the field that names it, and kept as ipercom.ts keeps it
+  // once it has read the answer: no throw either.
   const gateway = `gw${"7".repeat(200000)}`;
   assert.equal(fitForLog(`{"sip_address":"sip:${gateway}@10.0.0.9"}`), '{"sip_address":"sip:<gateway account>@10.0.0.9"}');
+  assert.doesNotThrow(() => keepAccountOutOfLogs(gateway, "<gateway account>"));
   assert.equal(fitForLog(`calling ${gateway}`), "calling <gateway account>");
 });
+
 
 test("past the names the pattern holds, the latest are replaced as they are written, and nothing throws", () => {
   // A pattern of 3000 names took 44 ms a line (1000: 4 ms, measured in Node 22), and some 32000
@@ -38,4 +41,14 @@ test("past the names the pattern holds, the latest are replaced as they are writ
   // A name seen again keeps its label.
   keepAccountOutOfLogs(name(299), "<station account>");
   assert.equal(fitForLog(name(299)), "<station account 300>");
+});
+
+test("names in sip_address fields take no room from the add-on's own: past any number of them, an account kept later stays out", () => {
+  // Any MESSAGE can have the field, as many as are sent, and at debug each one is written. Kept,
+  // their names filled the pattern, and an account the add-on learned after them (a station that
+  // introduced itself) was soon pushed out of the few replaced as written, and into the log. The
+  // pattern is full by now (the test before), so this account is one of those few.
+  keepAccountOutOfLogs("00_1E_E0_AA_BB_CC", "<late OUT account>");
+  for (let i = 0; i < 300; i++) fitForLog(`{"sip_address":"junk${String(i).padStart(4, "0")}@198.51.100.7"}`);
+  assert.equal(fitForLog("MESSAGE sip:00_1E_E0_AA_BB_CC@sip.urmet.com"), "MESSAGE sip:<late OUT account>@sip.urmet.com");
 });

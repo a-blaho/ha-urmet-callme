@@ -185,7 +185,7 @@ test("an account kept already keeps its label; another name with the same label 
   );
 });
 
-test("an Ipercom gateway's name is kept out from the answer that names it on, in either form", () => {
+test("an Ipercom gateway's name is kept out of the answer that names it, in either form, and of later lines once ipercom.ts keeps it", () => {
   // The place's answer is written (at debug) before the add-on has read it, and its From is the gateway.
   const answer =
     "<<< RAW inbound:\nMESSAGE sip:inst@10.0.0.2:40000 SIP/2.0\r\nFrom: <sip:ugw7f3a9c2e41b8d605aa@sip.urmet.com>;tag=1\r\n" +
@@ -194,18 +194,19 @@ test("an Ipercom gateway's name is kept out from the answer that names it on, in
   assert.ok(!shown.includes("ugw7f3a9c2e41b8d605aa"), shown);
   assert.match(shown, /From: <sip:<gateway account>@sip\.urmet\.com>;tag=1/);
   assert.match(shown, /"sip_address":"<gateway account>@sip\.urmet\.com","alive":true/);
-  // learned: the requests that go to it from then on
-  assert.equal(
-    fitForLog(">>> MESSAGE sip:ugw7f3a9c2e41b8d605aa@sip.urmet.com SIP/2.0"),
-    `>>> MESSAGE sip:${GATEWAY_LABEL}@sip.urmet.com SIP/2.0`,
-  );
-  // another place's gateway, named with its scheme, is numbered
-  assert.equal(
-    fitForLog('{"sip_address":"sip:vgw0123456789abcdef@sip.urmet.com"}'),
-    '{"sip_address":"sip:<gateway account 2>@sip.urmet.com"}',
-  );
-  // a value cut short, and a name too short to keep, are replaced where they stand; neither is learned
+  // The field teaches no later line: any MESSAGE can have it, and names kept from it took the room of
+  // the add-on's own. ipercom.ts keeps the gateway's once it has read the answer.
+  const request = ">>> MESSAGE sip:ugw7f3a9c2e41b8d605aa@sip.urmet.com SIP/2.0";
+  assert.equal(fitForLog(request), request);
+  keepAccountOutOfLogs("ugw7f3a9c2e41b8d605aa", GATEWAY_LABEL);
+  assert.equal(fitForLog(request), `>>> MESSAGE sip:${GATEWAY_LABEL}@sip.urmet.com SIP/2.0`);
+  // another place's gateway, named with its scheme: replaced in its answer, and numbered once kept
+  const other = '{"sip_address":"sip:vgw0123456789abcdef@sip.urmet.com"}';
+  assert.equal(fitForLog(other), `{"sip_address":"sip:${GATEWAY_LABEL}@sip.urmet.com"}`);
+  keepAccountOutOfLogs("vgw0123456789abcdef", GATEWAY_LABEL);
+  assert.equal(fitForLog(other), '{"sip_address":"sip:<gateway account 2>@sip.urmet.com"}');
+  // a value cut short, and a name too short to be an account's, are replaced where they stand only
   assert.equal(fitForLog('<<< inbound MESSAGE: {"sip_address":"wgw98765'), `<<< inbound MESSAGE: {"sip_address":"${GATEWAY_LABEL}`);
   assert.equal(fitForLog("wgw98765 elsewhere"), "wgw98765 elsewhere");
-  assert.equal(fitForLog('{"sip_address":"gw1@sip.urmet.com"}'), `{"sip_address":"${GATEWAY_LABEL}@sip.urmet.com"}`);
+  assert.equal(fitForLog('{"sip_address":"gw1@sip.urmet.com"} gw1'), `{"sip_address":"${GATEWAY_LABEL}@sip.urmet.com"} gw1`);
 });

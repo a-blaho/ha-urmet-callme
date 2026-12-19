@@ -63,12 +63,12 @@ const pattern = (n: string) =>
 
 /** How many names the pattern holds, and how long one of them may be. A real installation has a few
  *  dozen, none longer than the cloud's own (`cfwunique_<address>_<expiry>`, an address being at most
- *  254 characters); but any MESSAGE can name one (an introduction's `mac`, a `sip_address`), as long
- *  as the message and as many as are sent. In Node 22 a pattern of 1000 names takes 4 ms a line and
- *  one of 3000, 44 ms; and V8 refuses patterns past limits of its own (`Regular expression too
- *  large`; one name of 50000 characters beside two of the add-on's was refused): that throw ended the
- *  add-on wherever a line was being written, and at every start for a station, whose name is kept
- *  (stationDiscovery.ts). */
+ *  254 characters); but a MESSAGE can name one (an introduction's `mac`, taken as the station as the
+ *  app takes it: stationDiscovery.ts), as long as the message and as many as are sent. In Node 22 a
+ *  pattern of 1000 names takes 4 ms a line and one of 3000, 44 ms; and V8 refuses patterns past
+ *  limits of its own (`Regular expression too large`; one name of 50000 characters beside two of the
+ *  add-on's was refused): that throw ended the add-on wherever a line was being written, and at
+ *  every start for a station, whose name is kept (stationDiscovery.ts). */
 const PATTERN_NAMES = 256;
 const PATTERN_NAME_LENGTH = 512;
 /** How many of the names the pattern does not hold are kept out of the log: the latest, replaced as
@@ -104,10 +104,12 @@ export function keepAccountOutOfLogs(name: string, label: string): void {
 
 /** An Ipercom place's gateway, where its requests go: the place names it in its answer to
  *  `get_gateway_sip_address_req` (`sip_address`, as `user@host` or `sip:user@host`), and that answer
- *  is written at `debug` before the add-on has read it. So the log learns the name from the field
- *  itself, in the line that has it, and ipercom.ts names it as well, for a run at `info`, which does
- *  not write the answer. A value cut short (a body shown in part) is replaced all the same, and not
- *  learned: a part of a name kept would stand for a name of its own. */
+ *  is written at `debug` before the add-on has read it. So a name in that field is replaced in the
+ *  line that has it, wherever it stands there (the answer's From is the gateway), and ipercom.ts
+ *  keeps it out of the log from then on, once it has read the answer. It is not kept here: any
+ *  MESSAGE can have the field, as many as are sent, and names kept from it took the room of the
+ *  add-on's own (PATTERN_NAMES), whose latest went into the log once more of them came. A value cut
+ *  short (a body shown in part) is replaced all the same, where it stands. */
 export const GATEWAY_LABEL = "<gateway account>";
 // The look-ahead before the scheme: an optional scheme in front of it would give a label way.
 const GATEWAY_FIELD = /("sip_address"\s*:\s*"(?!(?:sips?:)?<)(?:sips?:)?)([^"@\s]+)/gi;
@@ -158,16 +160,21 @@ function locatesNothing(a: number, b: number): boolean {
  *  An address on the user's own network stays: it locates nothing, and a problem there is read
  *  from it. */
 export function fitForLog(text: string): string {
+  // A gateway's name in a `sip_address` field, whole (what follows it ends it), and long enough to
+  // be an account's (keepAccountOutOfLogs): replaced in this line only (GATEWAY_FIELD).
+  const fieldNames: string[] = [];
   for (const m of text.matchAll(GATEWAY_FIELD)) {
     const after = text[m.index + m[0].length];
-    if (after === "@" || after === '"') keepAccountOutOfLogs(m[2], GATEWAY_LABEL);
+    if ((after === "@" || after === '"') && m[2].length >= 6) fieldNames.push(m[2]);
   }
   let named = text;
   for (const [name, shown] of asWritten) named = named.split(name).join(shown); // first: a long one whole
   if (accountNames)
     named = named.replace(accountNames, (...m: unknown[]) => accountLabels[(m.slice(1, 1 + accountLabels.length) as (string | undefined)[]).findIndex((g) => g !== undefined)]);
+  // After the names kept, whose labels a gateway kept by ipercom.ts keeps; the longest first.
+  for (const name of fieldNames.sort((a, b) => b.length - a.length)) named = named.split(name).join(GATEWAY_LABEL);
   return (login ? named.replace(login, LOGIN_HIDDEN) : named)
-    .replace(GATEWAY_FIELD, `$1${GATEWAY_LABEL}`) // what no name kept covers: cut short, or short
+    .replace(GATEWAY_FIELD, `$1${GATEWAY_LABEL}`) // what the names above leave: cut short, or short
     .replace(PUSH_TOKEN, `$1${PUSH_TOKEN_HIDDEN}`)
     .replace(IPV4, (ip: string, a: string, b: string, c: string, d: string) => {
       const noAddress = [a, b, c, d].some((n) => Number(n) > 255);

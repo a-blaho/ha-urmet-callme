@@ -40,6 +40,8 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 #include "talkout.h"
 #include "h264tap.h"
@@ -442,15 +444,56 @@ static void lp_add_account(LinphoneCore *lc, const char *tag, const char *user, 
   TAP_LOG("%s registering %s over %s ...\n", tag, identity, server);
 }
 
+/* liblinphone's own lines (its warnings and errors at debug, everything with the trace) go to stderr,
+ * which the control plane passes on to the log (proc.ts relayToLog), in bctoolbox's own format. Left
+ * to itself the library wrote all but its errors to stdout, where the helper's machine lines are read
+ * (helperProtocol.ts): a line of its with a line break in it (what a peer sent) made a line of its
+ * own there, which could read as one. */
+static void lp_log_line(const char *domain, BctbxLogLevel level, const char *fmt, va_list args) {
+  const char *name = level == BCTBX_LOG_DEBUG     ? "debug"
+                     : level == BCTBX_LOG_TRACE   ? "trace"
+                     : level == BCTBX_LOG_MESSAGE ? "message"
+                     : level == BCTBX_LOG_WARNING ? "warning"
+                     : level == BCTBX_LOG_ERROR   ? "error"
+                     : level == BCTBX_LOG_FATAL   ? "fatal"
+                                                  : "log";
+  struct timeval tv;
+  gettimeofday(&tv, NULL);
+  struct tm tm;
+  localtime_r(&tv.tv_sec, &tm);
+  flockfile(stderr);
+  fprintf(stderr, "%04d-%02d-%02d %02d:%02d:%02d:%03d %s-%s-", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+          tm.tm_hour, tm.tm_min, tm.tm_sec, (int)(tv.tv_usec / 1000), domain ? domain : "bctbx", name);
+  vfprintf(stderr, fmt, args);
+  fputc('\n', stderr);
+  fflush(stderr);
+  funlockfile(stderr);
+}
+
+/* Called by each helper first thing, before any other call into the library. Two handlers: the
+ * default one, which renders every line from now on, and the one the core puts back when it is
+ * created, which liblinphone 5.2.0 sets with this deprecated call (measured: with the first alone,
+ * the core's creation put stdout back). One line still goes to stdout: the library's own at its
+ * load, before main(), a fixed warning about belle-sip's object pool, which carries nothing from
+ * outside. video-recv/test/recv_check.mjs and station_check.mjs hold the rest. */
+static void lp_log_to_stderr(void) {
+  bctbx_set_log_handler(lp_log_line);
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+  linphone_core_set_log_handler(lp_log_line);
+#pragma GCC diagnostic pop
+}
+
 static LinphoneCore *lp_create_core(const LpSetup *s, LinphoneCoreCbs *cbs) {
   LinphoneFactory *factory = linphone_factory_get();
   g_lp_debug = s->debug;
   g_tap_debug = s->debug;
   TAP_LOG("%s the camera is relayed to go2rtc as two independent streams: video as received, sound as Opus\n",
           s->tag);
-  /* liblinphone's own log: its warnings and errors at debug (a failed REGISTER, a refused SRTP, a
-   * codec mismatch say why in there), the full message trace only when asked for by name - at
-   * ~100 lines/s it pushed the add-on's own lines out of the Supervisor log window in under a minute. */
+  /* liblinphone's own log, on stderr (lp_log_line): its warnings and errors at debug (a failed
+   * REGISTER, a refused SRTP, a codec mismatch say why in there), the full message trace only when
+   * asked for by name - at ~100 lines/s it pushed the add-on's own lines out of the Supervisor log
+   * window in under a minute. */
   if (s->trace || s->debug) {
     LinphoneLoggingService *ls = linphone_logging_service_get();
     linphone_logging_service_set_log_level(ls, s->trace ? LinphoneLogLevelDebug : LinphoneLogLevelWarning);

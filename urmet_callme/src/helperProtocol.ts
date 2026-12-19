@@ -89,13 +89,14 @@ export function viewerCommand(address: string): string {
   return address ? cameraCommand(address) : HelperCommand.CAMERA;
 }
 
-/** The `RESULT <cmd> ok|fail` line the helpers print per command: door/gate tones '1'/'2' (the station helper
- *  always) and camera switches 'N'. Every
- *  command recv answers must match, or its pending queue shifts onto the wrong press. Matched anywhere
- *  in the line: the station's lines carry a `[station]` tag, recv's a timestamp prefix, and a fail may
- *  carry a reason. */
+/** The `RESULT <cmd> ok|fail` line the station helper prints per command (stationcore.h): door/gate
+ *  tones '1'/'2' and camera switches 'N', a fail with its reason. The answers of a kind are taken in
+ *  the order of the commands, so a line taken for an answer that is none shifts them onto the wrong
+ *  press. A whole line, as every machine line, and as the helper prints it: a line of its log can
+ *  carry what the station sent (`call error`: the reason phrase), and with the answer matched
+ *  anywhere in a line, a reason phrase that said `RESULT 1 ok` answered the press waiting. */
 export function parseResult(line: string): { digit: ToneDigit; ok: boolean; why: string } | null {
-  const m = /RESULT ([12N]) (ok|fail)(?: \(([^)]*)\))?/.exec(line);
+  const m = /^RESULT ([12N]) (ok|fail)(?: \((.*)\))?$/.exec(line);
   return m ? { digit: m[1] as ToneDigit, ok: m[2] === "ok", why: m[3] ?? "" } : null;
 }
 
@@ -110,9 +111,9 @@ export type HelperEvent =
   | { kind: "message"; text: string } // recv
   | { kind: "log" };
 
-/** Classify one stdout line from a helper. Machine lines are exact from their first character (a log
- *  line starts with a stamp or a tag, so none can be taken for one), RESULT is matched anywhere (see
- *  parseResult); anything else is a log line. */
+/** Classify one stdout line from a helper. Machine lines are whole lines, exact from their first
+ *  character (a log line starts with a stamp or a tag, so none can be taken for one); anything else is
+ *  a log line. liblinphone's own lines are not among them: they go to stderr (lpcommon.h). */
 export function parseHelperLine(line: string): HelperEvent {
   if (line === "RING gone" || line === "RING answered" || line === "RING shown" || line === "RING dark")
     return { kind: "ring", status: line.slice(5) as "gone" | "answered" | "shown" | "dark", panel: "" };

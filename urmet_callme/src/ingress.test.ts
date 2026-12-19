@@ -6,6 +6,7 @@ import { AddressInfo, connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fromIngressProxy, ingressServer, INGRESS_PROXY, noticePage } from "./ingress.js";
+import { setLevel } from "./logger.js";
 
 test("the panel's notice: the text as text, on a page that reloads itself", () => {
   const html = noticePage("Not connected yet: login HTTP 500 <b>&</b>. The add-on keeps trying.");
@@ -141,6 +142,20 @@ test("a caller that is not Home Assistant's proxy gets nothing, whatever the pan
     assert.equal(await upgrade(port), "", "a WebSocket is dropped without an answer");
   }
   assert.deepEqual(go2rtc.asked, [], "and none of it reaches go2rtc");
+});
+
+test("a refused caller's address is in the log by its start only: anyone on the network can send one, as long as a request's head", async (t) => {
+  setLevel("debug");
+  t.after(() => setLevel());
+  const logged = t.mock.method(console, "log", () => {});
+  const { server } = ingressServer(true, "/nowhere.sock");
+  const port = await listening(t, server);
+  const long = `/api/streams?${"x".repeat(12000)}`;
+  assert.equal((await fetchPage(port, long)).status, 403);
+  const lines = logged.mock.calls.map((c) => String(c.arguments[0])).filter((l) => l.includes("refused GET"));
+  assert.equal(lines.length, 1);
+  assert.ok(lines[0].includes(`refused GET ${long.slice(0, 120)} from `), lines[0].slice(0, 200));
+  assert.ok(lines[0].length < 400, `a line of ${lines[0].length} characters`);
 });
 
 test("Home Assistant's proxy gets the notice, the blank page, or go2rtc's pages and WebSocket", async (t) => {

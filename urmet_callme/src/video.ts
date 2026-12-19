@@ -50,7 +50,7 @@ import { micFifo } from "./go2rtc.js";
 import type { AvailableDevice, DeviceCallOpts, PlaceAnswer } from "./ipercom.js";
 import { fitForLog, isDebug, keepAccountOutOfLogs, logger } from "./logger.js";
 import { HelperCommand, parseHelperLine, viewerCommand } from "./helperProtocol.js";
-import { childEnv, isAlive, waitForExit, whenGone, type HelperChild } from "./proc.js";
+import { childEnv, isAlive, startFailure, waitForExit, whenGone, type HelperChild } from "./proc.js";
 import { canonTopo, stableUuid } from "./util.js";
 
 const log = logger("video");
@@ -381,26 +381,37 @@ export class VideoService implements CameraService {
     // stdin: the commands; stdout: its machine lines and its log; stderr: liblinphone's own lines.
     // Both outputs are passed on through the log's filter: recv registers the camera account, whose
     // name carries the login address (logger.ts).
-    const recv = this.sys.procs.spawn(
-      "recv",
-      [this.sharedBUser, pass],
-      childEnv({
-        SIP_REALM: this.callme.realm,
-        RECV_DATA_DIR: dataDir,
-        // Stable instance id: this single recv registers account B across respawns/camera switches;
-        // without it each restart would leave a stale binding on B (see util.stableUuid).
-        RECV_UUID: stableUuid(`urmet-recv:${this.sharedBUser}`),
-        RECV_IDLE_SECONDS: String(RECV_IDLE_SECONDS),
-        RECV_AUDIO_IN: TALK_FIFO, // announcements: the clip recv plays into the call
-        ...(this.twoWayAudio ? { RECV_MIC_IN: MIC_FIFO } : {}), // two-way audio: the viewer's microphone
-        // two_way_audio_open_at_start: the camera call is answered with its audio open (recv.c has the why)
-        ...(this.twoWayAudio && this.micOpenAtStart ? { RECV_AUDIO_OPEN: "1" } : {}),
-        RECV_TALK_WARMUP_MS: String(this.talkWarmupMs),
-        RECV_RING_ACCOUNTS: this.ringAccounts(),
-        // log_level debug -> recv's own trace (SIP trace + per-5s audio RTP counters).
-        ...(isDebug() ? { RECV_DEBUG: "1" } : {}),
-      }),
-    );
+    const env = childEnv({
+      SIP_REALM: this.callme.realm,
+      RECV_DATA_DIR: dataDir,
+      // Stable instance id: this single recv registers account B across respawns/camera switches;
+      // without it each restart would leave a stale binding on B (see util.stableUuid).
+      RECV_UUID: stableUuid(`urmet-recv:${this.sharedBUser}`),
+      RECV_IDLE_SECONDS: String(RECV_IDLE_SECONDS),
+      RECV_AUDIO_IN: TALK_FIFO, // announcements: the clip recv plays into the call
+      ...(this.twoWayAudio ? { RECV_MIC_IN: MIC_FIFO } : {}), // two-way audio: the viewer's microphone
+      // two_way_audio_open_at_start: the camera call is answered with its audio open (recv.c has the why)
+      ...(this.twoWayAudio && this.micOpenAtStart ? { RECV_AUDIO_OPEN: "1" } : {}),
+      RECV_TALK_WARMUP_MS: String(this.talkWarmupMs),
+      RECV_RING_ACCOUNTS: this.ringAccounts(),
+      // log_level debug -> recv's own trace (SIP trace + per-5s audio RTP counters).
+      ...(isDebug() ? { RECV_DEBUG: "1" } : {}),
+    });
+    let recv: HelperChild;
+    try {
+      recv = this.sys.procs.spawn("recv", [this.sharedBUser, pass], env);
+    } catch (e) {
+      // A start that throws leaves no recv: the cameras get no call. Node throws for an argument it
+      // cannot hand on (startFailure): no try passes with the camera account the cloud gave. Any
+      // other is tried again like a recv that went. The throw ended the add-on at its start.
+      const failed = startFailure(e);
+      log.warn(
+        `recv ${failed.why}` +
+          (failed.again ? `; trying again in ${this.t.respawnMs / 1000}s` : ": not with the camera account the cloud gave"),
+      );
+      if (failed.again) setTimeout(() => this.spawnRecv(pass), this.t.respawnMs);
+      return;
+    }
     this.recv = recv;
     let out = "";
     recv.stdout?.setEncoding("utf8");

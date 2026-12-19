@@ -47,6 +47,10 @@ export function fromIngressProxy(remoteAddress: string | undefined): boolean {
 const REFUSAL =
   "This page is served through Home Assistant only. Open it from the add-on's page there: Open Web UI.\n";
 
+/** A refused request's address, as the log shows it: its start. Anyone on the network can send one,
+ *  each as long as Node takes a request's head (16 KiB), and at `debug` each is a line. */
+const shownUrl = (req: IncomingMessage) => (req.url ?? "").slice(0, 120);
+
 // A blank, theme-aware page (CSS system color `Canvas` follows the viewer's light/dark theme).
 // `refresh` is set only while waiting for go2rtc to come up, so the panel self-heals into the camera
 // UI once it answers; the video-off page is static.
@@ -99,7 +103,7 @@ export function ingressServer(
   const stranger = (req: IncomingMessage): boolean => {
     const from = req.socket.remoteAddress;
     if (letIn(from)) return false;
-    log.debug(`refused ${req.method} ${req.url} from ${from}: only Home Assistant's proxy (${INGRESS_PROXY}) is served`);
+    log.debug(`refused ${req.method} ${shownUrl(req)} from ${from}: only Home Assistant's proxy (${INGRESS_PROXY}) is served`);
     return true;
   };
   const server = createServer((req, res) => {
@@ -111,7 +115,7 @@ export function ingressServer(
     if (!videoEnabled) return void sendPage(res, blankPage());
     const why = refusal(req, false);
     if (why) {
-      log.debug(`panel: refused ${req.method} ${(req.url ?? "").slice(0, 120)}: ${why}`);
+      log.debug(`panel: refused ${req.method} ${shownUrl(req)}: ${why}`);
       return refuse(res);
     }
     forwardRequest(req, res, go2rtcApi, () => sendPage(res, blankPage(3)));
@@ -122,7 +126,7 @@ export function ingressServer(
     if (stranger(req) || !videoEnabled || notice !== undefined) return void socket.destroy();
     const why = asksForWebSocket(req) ? refusal(req, true) : "an upgrade to something else than a WebSocket";
     if (why) {
-      log.debug(`panel: refused ${req.method} ${(req.url ?? "").slice(0, 120)}: ${why}`);
+      log.debug(`panel: refused ${req.method} ${shownUrl(req)}: ${why}`);
       return refuseUpgrade(socket);
     }
     forwardUpgrade(req, socket, head, go2rtcApi);

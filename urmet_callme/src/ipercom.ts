@@ -278,7 +278,8 @@ export class IpercomGateway {
     if (!reply?.sip_address)
       throw new Error(`gateway resolution failed: ${JSON.stringify(reply)}`);
     const gw = sipUri(String(reply.sip_address));
-    // Its name stays out of the log (logger.ts), as the place's own accounts' do.
+    // Its name stays out of the log from here on (logger.ts), as the place's own accounts' do. The
+    // answer's own line, which `debug` wrote before this, has it replaced where the field names it.
     keepAccountOutOfLogs(gw.replace(/^sips?:/i, "").split("@")[0], GATEWAY_LABEL);
     this.gateways.set(place.id, gw);
     // `alive` (defaults true when absent) is the panel's own reachability flag; false normally

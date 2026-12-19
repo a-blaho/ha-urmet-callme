@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import { PassThrough } from "node:stream";
 import { keepLoginOutOfLogs } from "./logger.js";
-import { childEnv, relayToLog, spawnHelper, whenGone } from "./proc.js";
+import { childEnv, relayToLog, spawnHelper, startFailure, whenGone } from "./proc.js";
 
 // The name of the account a camera helper registers, for the login jana.novakova@example.org.
 const ADDRESS = "jana.novakova@example.org";
@@ -171,3 +171,44 @@ test("a real child started with that environment has no token to give away", asy
   }
 });
 
+
+// ---- what a start can be handed, and a start that threw -----------------------------------------
+
+test(
+  "on Linux, an argument one byte short of the limit starts, and one at it is thrown at the start and not tried again",
+  { skip: process.platform === "linux" ? false : "the limit is Linux's" },
+  async () => {
+    // Counted in bytes, the closing NUL included: an introduction's MAC of 128 KiB was such a station.
+    const short = spawn("true", ["x".repeat(128 * 1024 - 1)]);
+    assert.deepEqual(await once(short, "exit"), [0, null]);
+    let thrown: unknown;
+    try {
+      spawn("true", ["\u00e9".repeat(64 * 1024)]);
+    } catch (e) {
+      thrown = e;
+    }
+    assert.deepEqual(startFailure(thrown), { why: "could not be started (E2BIG)", again: false });
+  },
+);
+
+test("a start that threw: only its code is shown, and arguments that cannot pass are not tried again", () => {
+  // A NUL, against Node's own start: it throws before any program is looked for, on every system,
+  // and its error names the argument, here a password.
+  let thrown: unknown;
+  try {
+    spawn("true", ["user", "pw\0secret"]);
+  } catch (e) {
+    thrown = e;
+  }
+  assert.deepEqual(startFailure(thrown), { why: "could not be started (ERR_INVALID_ARG_VALUE)", again: false });
+  const coded = (code: string, message = `spawn ${code}`) => Object.assign(new Error(message), { code });
+  assert.deepEqual(startFailure(coded("E2BIG")), { why: "could not be started (E2BIG)", again: false });
+  assert.deepEqual(startFailure(coded("ERR_INVALID_ARG_TYPE", "not a string")), {
+    why: "could not be started (ERR_INVALID_ARG_TYPE)",
+    again: false,
+  });
+  // anything else may pass at a later try
+  assert.deepEqual(startFailure(coded("ENOMEM")), { why: "could not be started (ENOMEM)", again: true });
+  assert.deepEqual(startFailure(new Error("odd")), { why: "could not be started (error)", again: true });
+  assert.deepEqual(startFailure(undefined), { why: "could not be started (error)", again: true });
+});

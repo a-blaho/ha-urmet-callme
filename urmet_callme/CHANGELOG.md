@@ -153,7 +153,10 @@ from 1.6.0 on your station, please open an issue with a `debug` log.
   text was `null`, or an introduction whose MAC was not text, ended the add-on. A malformed message
   from Urmet's server (a negative or huge `Content-Length`, a head that never ends) could loop or
   pile up memory, and SIP's short header names were not read. Each is now ignored or drops the
-  connection, which comes back within 25 s.
+  connection, which comes back within 25 s. At a 2Voice place the cloud does not list, an
+  introduction whose MAC had a NUL in it, or was 128 KiB long, ended the add-on at every start from
+  then on: the MAC is kept as the station, and the station's helper cannot be started with it. The
+  add-on now goes on without that helper, and starts it with the next station it learns.
 - **The Supervisor's own socket.** The add-on talks to the Supervisor on the socket it gives each
   add-on since 2026.11.1, and uses the token only with an older Supervisor, which avoids the
   Supervisor's warning (a Repairs entry for a locally installed add-on).
@@ -166,6 +169,12 @@ from 1.6.0 on your station, please open an issue with a `debug` log.
   that waited together with a press used to go out first, so the press opened the next entrance.
   They now go out in the order they were made, one tone at a time: two presses in the same moment
   used to open only one, because the media library drops a tone that comes while it sends another.
+- **A station's refusal no longer passes for a press that worked.** The 2Voice helper writes what a
+  station says when it refuses a call into its log, among the lines the add-on reads its answers
+  from, and those words could be read as an answer: a press that had failed was reported done, and
+  the next press got the failure. Now only a whole line is an answer, the far end's words stay
+  inside the log line that names them (in both media helpers), and at `debug` the media library's
+  own lines no longer go among the answers.
 - **Two calls at the same time got each other's picture.** Every media helper took its call's sound
   and picture on the same two ports, so two calls at once (at two 2Voice places, or a 2Voice press
   while an Ipercom camera is open) could swap pictures or lose one. Every call now gets ports of its

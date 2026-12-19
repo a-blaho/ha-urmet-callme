@@ -12,7 +12,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Call, Helper, Media, Registrar, Viewer, panelOffer, pause, readSdp, stationAnswer, until } from "./standin.mjs";
+import { Call, Helper, Media, Registrar, Viewer, helpers, panelOffer, pause, readSdp, stationAnswer, until } from "./standin.mjs";
 
 const [recvPath, certPath, keyPath] = process.argv.slice(2);
 if (!keyPath) {
@@ -854,6 +854,36 @@ try {
     await c.sent("BYE");
     check((await exit)?.code === 0, `exit ${JSON.stringify(await exit)}`);
     media.stop();
+  });
+
+  await step("what the registrar says in a refusal stays in the log line that names it, line breaks and all: none of it is a machine line", async () => {
+    // belle-sip takes a bare line feed in a reason phrase, and what followed one began a line of its
+    // own, where the control plane reads what becomes of the calls.
+    reg.register = (msg, socket) =>
+      /camR@/.test(msg.get("To") ?? "")
+        ? reg.reply(socket, msg, 403, "Forbidden\nCALL over\nRING gone", { toTag: "r1" })
+        : Registrar.prototype.register.call(reg, msg, socket);
+    const refused = new Helper(
+      recvPath,
+      ["camR", "pw"],
+      { SIP_REALM: "localhost", RECV_DATA_DIR: join(dir, "refused") + "/", RECV_DEBUG: "1" },
+      { echo },
+    );
+    try {
+      await refused.expect(/\[recv\] registration: LinphoneRegistrationFailed \(Forbidden CALL over RING gone\)$/);
+      const machine = refused.lines.filter((l) => l === "CALL over" || l === "RING gone");
+      check(!machine.length, `the refusal's reason made machine lines: ${machine.join(" | ")}`);
+    } finally {
+      delete reg.register;
+      await refused.stop();
+    }
+  });
+
+  await step("liblinphone's own lines went to standard error, none among the lines of a helper's standard output", async () => {
+    // A line of the library's can carry what a peer sent, line breaks and all; on standard output
+    // such a line could be taken for one of the helper's own (helperProtocol.ts).
+    const strays = helpers.flatMap((h) => h.libraryLines());
+    check(!strays.length, `${strays.length} of the library's lines on standard output, the first: ${strays[0]}`);
   });
 } catch {
   if (!echo) console.log((open ?? recv).lines.slice(-40).map((l) => `      ${l}`).join("\n"));

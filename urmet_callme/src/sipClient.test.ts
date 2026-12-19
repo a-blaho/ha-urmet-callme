@@ -668,3 +668,19 @@ test("callerName and uriUser read the first KiB of a header (their patterns take
   assert.equal(uriUser(`${long}sip:abc@host`), "");
   assert.equal(uriUser(`"Panel" <sip:abc@host>${long}`), "abc");
 });
+
+test("an introduction handler that throws breaks nothing: the message is answered, and the next one read", async () => {
+  // It runs in the socket's data handler, where a throw ends the add-on; the other hooks were
+  // guarded already.
+  const { sock, sip } = await connected();
+  const intros: string[] = [];
+  sip.onIntroduction = ({ mac }) => {
+    intros.push(mac);
+    if (intros.length === 1) throw new Error("a handler's bug");
+  };
+  const intro = (mac: string) => JSON.stringify({ type: "introduction_resp", mac, name: "Hall" });
+  assert.doesNotThrow(() => sock.request("MESSAGE", "intro-1", ["Content-Type: text/plain"], intro("00:1E:E0:03:38:F8")));
+  sock.request("MESSAGE", "intro-2", ["Content-Type: text/plain"], intro("00:1E:E0:AA:BB:CC"));
+  assert.deepEqual(intros, ["00:1E:E0:03:38:F8", "00:1E:E0:AA:BB:CC"]);
+  assert.equal(sock.written.filter((w) => w.startsWith("SIP/2.0 200 OK")).length, 2);
+});

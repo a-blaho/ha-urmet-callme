@@ -24,7 +24,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Helper, Media, Registrar, Viewer, panelOffer, pause, readSdp, stationAnswer, until } from "./standin.mjs";
+import { Helper, Media, Registrar, Viewer, helpers, panelOffer, pause, readSdp, stationAnswer, until } from "./standin.mjs";
 
 const [stationPath, certPath, keyPath] = process.argv.slice(2);
 if (!keyPath) {
@@ -202,6 +202,25 @@ try {
     const c = await placed("door");
     c.refuse(486, "Busy Here");
     await st.expect("RESULT 1 fail (the station ended the call)");
+    await none(REDIAL * 3, "the call was placed again after the station refused it");
+  });
+
+  await step("what the station says in a refusal stays in the log line that names it, line breaks and all: the press gets one answer", async () => {
+    // belle-sip takes a bare line feed in a reason phrase, and what followed one began a line of its
+    // own, where the control plane reads the answers to presses: this one answered the press "ok".
+    const from = st.lines.length;
+    st.say("1");
+    const c = await placed("door");
+    c.refuse(486, "Busy\nRESULT 1 ok\nHere\rRESULT 1 ok\rnow");
+    await st.expect("RESULT 1 fail (the station ended the call)");
+    const said = st.lines.slice(from);
+    const answers = said.filter((l) => l.startsWith("RESULT"));
+    check(answers.length === 1, `the press got ${answers.length} answers: ${answers.join(" | ")}`);
+    check(
+      said.some((l) => l.startsWith("[station] call error: 486 Busy RESULT 1 ok Here RESULT 1 ok now")),
+      "the refusal's reason is not one log line",
+    );
+    check(!said.some((l) => l.includes("\r")), "a carriage return reached a line");
     await none(REDIAL * 3, "the call was placed again after the station refused it");
   });
 
@@ -595,6 +614,13 @@ try {
     await st.expect("RESULT 1 fail (the helper is stopping)");
     await c.sent("CANCEL");
     check((await exit)?.code === 0, `exit ${JSON.stringify(await exit)}`);
+  });
+
+  await step("liblinphone's own lines went to standard error, none among the lines of a helper's standard output", async () => {
+    // A line of the library's can carry what a peer sent, line breaks and all; on standard output
+    // such a line could be taken for one of the helper's own (helperProtocol.ts).
+    const strays = helpers.flatMap((h) => h.libraryLines());
+    check(!strays.length, `${strays.length} of the library's lines on standard output, the first: ${strays[0]}`);
   });
 } catch {
   if (!echo) for (const h of [st, stb, sto]) if (h) console.log(h.lines.slice(-40).map((l) => `      ${l}`).join("\n"));

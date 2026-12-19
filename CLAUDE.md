@@ -53,7 +53,7 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
 | `cameraPipeline.ts`, `go2rtc.ts`, `go2rtcGate.ts`, `helperProtocol.ts` | what a camera is to the rest of the add-on, whichever family serves it (`Camera`, `CameraService`: `video.ts` and `twoVoiceStation.ts` are both behind it); the one go2rtc and the one control endpoint for all of them (`CameraPipeline`, `controlHandler`), the check of the address a camera is published to, the FIFOs of announcements and the microphone, what a camera service does to the system (`HelperProcs`), the hardened go2rtc config (and, with `two_way_audio`, its backchannel source per stream), the helper stdin/stdout alphabet of both helpers; the API port, which is the add-on's filter in front of go2rtc's API, itself on a unix socket only (`refusal`; what a WebSocket's client sends: `ClientFrames`; `startGate`) |
 | `announce.ts` | announcements (TTS or URL → talk FIFO), one at a time per helper, in the order they were asked for (`queueUp`); every clip is fetched here (an audio URL by `fetchAudio`, which refuses the host's own and Home Assistant's internal addresses at every hop) and piped to ffmpeg |
 | `mqtt.ts`, `micSwitch.ts` | MQTT discovery entities and command routing (`publishEntity`; a command is a message sent now, never one the broker kept), and whether anything can be started at a place right now (`reportPlaces`); what a viewer's microphone gets on an Ipercom call (the per-camera microphone switches themselves are held by the services, see the rule below) |
-| `util.ts`, `proc.ts`, `logger.ts`, `station.ts` | pure helpers (what went wrong, in words: `reasonOf`), child-process helpers (a media helper's start: `spawnHelper`, which catches its stdin's errors: a command written as a helper ends would otherwise end the add-on; what a child is given: `childEnv`; its output: `relayToLog`), logging, learned stations |
+| `util.ts`, `proc.ts`, `logger.ts`, `station.ts` | pure helpers (what went wrong, in words: `reasonOf`), child-process helpers (a media helper's start: `spawnHelper`, which catches its stdin's errors: a command written as a helper ends would otherwise end the add-on; a start that threw, and whether another can go better: `startFailure`; what a child is given: `childEnv`; its output: `relayToLog`), logging, learned stations |
 
 ## Rules that are not obvious from the code
 
@@ -127,7 +127,11 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
   `introduction_resp` (`UCFMessageManager`). The app learns no station from a ring; here a ring
   names one only while none is known and only a caller whose account is a MAC, and the census (the
   account's REGISTER bindings, `deviceCandidates`) leaves out the add-on's own helper's binding
-  (`stationHelperUuid`), which the app, having no helper, never sees.
+  (`stationHelperUuid`), which the app, having no helper, never sees. The app hands the name on
+  inside its own process; the add-on hands it to the helper as an argument, and Node throws at the
+  start for one with a NUL in it or of 128 KiB: that ended the add-on, and at every start, the
+  station being kept. Such a name is taken all the same, as the app takes it, and the helper is not
+  started with it: the next station learned starts it (`startFailure` in `proc.ts`).
 - **What the camera helper does with a panel's call is decided in `recvcore.h`, and only there.**
   The same split as for 2Voice: the call, the held ring, an announcement, the viewer's microphone
   and who is watching are a state machine that knows no liblinphone, no clock and no file;
@@ -261,7 +265,14 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
   from the moment it takes it (`CALL answered`, `RING answered`) to its `CALL over`, so each line
   belongs to one call; a call that no request is waiting for is hung up (`onCallAnswered`). The
   alphabet is defined once in `helperProtocol.ts`, documented in each helper's usage text and held
-  by `video-recv/test/recv_check.mjs` against the compiled helper; keep the three in step.
+  by `video-recv/test/recv_check.mjs` against the compiled helper; keep the three in step. A
+  machine line is a whole line, and stdout has the helper's own lines only, each of them one line:
+  liblinphone's go to stderr (`lp_log_to_stderr` in `lpcommon.h`, the first thing each helper does;
+  one fixed warning at the library's load comes before it), and `slog`/`rlog` turn every line break
+  their arguments carry into a space. Their arguments carry what the far end says (a reason phrase,
+  in which belle-sip takes a bare line feed): matched anywhere in a line, a station's refusal
+  answered a press, and a line feed in one began a line of its own. Both checks hold it (a refusal
+  with line breaks in it; no library line on stdout).
 - **The place answers a camera request, and the answer is read.** An Ipercom place answers
   `call_device_req` before its panel calls: accepted, or refused with a result (busy,
   unreachable...). The answer goes to the request's `response_uri`, which is the camera account, so
@@ -399,9 +410,11 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
   none is known is handed over before the ring's line. Nor is an announcement's address shown with its
   query (`shownUrl`, `announce.ts`): a signed address has its key there.
   An Ipercom gateway is named in the place's answer (`sip_address`), which `debug` writes before the
-  add-on reads it, so `fitForLog` learns that name from the field itself, in the line that has it.
-  Any MESSAGE can name a station or a gateway, as long as the message and as many as are sent, so
-  the filter's pattern holds 256 names of at most 512 characters, the latest eight past it are
+  add-on reads it, so `fitForLog` replaces a name in that field in the line that has it, and
+  `ipercom.ts` keeps it once it has read the answer (`resolveGateway`). The field teaches the filter
+  nothing: any MESSAGE can have one, as many as are sent, and the names kept from them took the room
+  of the add-on's own, whose latest then went into the log. An introduction names a station, as
+  long as the message and as many as are sent, so the filter's pattern holds 256 names of at most 512 characters, the latest eight past it are
   replaced as they are written, and `keepAccountOutOfLogs` never throws: V8 refuses a pattern past
   limits of its own, and the throw ended the add-on wherever a line was written (and at every start
   for a station, which is kept).

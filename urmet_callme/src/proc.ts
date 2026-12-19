@@ -122,6 +122,19 @@ export function spawnHelper(command: string, args: string[], env: NodeJS.Process
   return child;
 }
 
+/** A start that threw, in words fit for the log, and whether another try can go better. Node
+ *  throws, where it reports a missing program as an "error" (whenGone), for an argument it cannot
+ *  hand on: one that is no text, holds a NUL, or is as long as Linux takes for one or longer (128 KiB,
+ *  E2BIG); a try with the same arguments fails the same way. Any other throw may pass later.
+ *  proc.test.ts holds both against Node's own start. Only the code is shown: the message holds the
+ *  argument, which is an account or its password. */
+export function startFailure(e: unknown): { why: string; again: boolean } {
+  const code = (e as NodeJS.ErrnoException | null)?.code;
+  const named = typeof code === "string" && code !== "";
+  const values = named && (code.startsWith("ERR_INVALID_ARG") || code === "E2BIG");
+  return { why: `could not be started (${named ? code : "error"})`, again: !values };
+}
+
 /** Names of environment variables that only the control plane has a use for: the secrets (the
  *  broker's address among them: it can hold a password), and the Supervisor's sockets, where a
  *  request needs no token at all (supervisor.ts). */

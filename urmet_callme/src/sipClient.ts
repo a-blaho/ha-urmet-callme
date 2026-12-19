@@ -626,7 +626,11 @@ export class SipClient {
     // introduction_resp is unsolicited (a device announcing itself on the shared account), so route
     // it by type via the hook rather than by id-correlation. Other replies correlate by body id.
     if (msg.type === "introduction_resp" && this.onIntroduction) {
-      this.onIntroduction({ mac: textOf(msg.mac), name: textOf(msg.name) });
+      try {
+        this.onIntroduction({ mac: textOf(msg.mac), name: textOf(msg.name) });
+      } catch {
+        /* a handler's error must not break SIP processing, as with the other hooks */
+      }
       return;
     }
     const cb = typeof msg.id === "number" ? this.pendingMsg.get(msg.id) : undefined;

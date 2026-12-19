@@ -620,3 +620,57 @@ test("stop() terminates every helper and resolves once they have exited", async 
   await stopped;
   assert.equal(svc.hasCall(p.id), false);
 });
+
+// ---- a start that throws ---------------------------------------------------------------------------
+
+/** Node's error for a NUL in an argument: its message holds the argument, here the password. */
+const nulInArgument = (args: string[]) =>
+  Object.assign(new TypeError(`The argument 'args[1]' must be a string without null bytes. Received '${args[1]}'`), {
+    code: "ERR_INVALID_ARG_VALUE",
+  });
+
+test("a helper whose start throws is a failed start in the log, never a throw; values that cannot pass wait for the next station", async (t) => {
+  // Node throws at the start for an argument it cannot hand on (a NUL, or one too long): the throw
+  // ended the add-on, and at every start for a station that is kept.
+  const warned = t.mock.method(console, "warn", () => {});
+  const p = place();
+  const { svc, procs } = service(p);
+  const real = procs.spawn.bind(procs);
+  let refuse = true;
+  procs.spawn = (command, args, env) => {
+    if (refuse) throw nulInArgument(args);
+    return real(command, args, env);
+  };
+  assert.doesNotThrow(() => svc.start());
+  await sleep(60); // several respawn delays
+  assert.equal(procs.spawns.length, 0, "no try at every respawn delay");
+  assert.throws(() => svc.open(p.id), /not ready/); // what asks for the helper is told
+  const lines = warned.mock.calls.map((c) => String(c.arguments[0]));
+  assert.ok(lines.some((l) => l.includes(`2Voice helper [${p.id}] could not be started (ERR_INVALID_ARG_VALUE)`)), lines.join("\n"));
+  assert.ok(lines.every((l) => !l.includes("pw1") && !l.includes("null bytes")), "Node's message, with the password, is not shown");
+  // the next station is tried, and starts
+  refuse = false;
+  p.outgoingUser = OTHER_STATION;
+  svc.stationLearned(p.id);
+  await flush();
+  assert.equal(procs.spawns.length, 1);
+  assert.equal(procs.spawns[0].args[2], `sip:${OTHER_STATION}@${REALM}`);
+  await svc.stop();
+});
+
+test("a start that throws for another reason is tried again like a helper that went", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  const p = place();
+  const { svc, procs } = service(p);
+  const real = procs.spawn.bind(procs);
+  let refusals = 1;
+  procs.spawn = (command, args, env) => {
+    if (refusals-- > 0) throw Object.assign(new Error("spawn ENOMEM"), { code: "ENOMEM" });
+    return real(command, args, env);
+  };
+  svc.start();
+  assert.equal(procs.spawns.length, 0);
+  await sleep(40);
+  assert.equal(procs.spawns.length, 1);
+  await svc.stop();
+});
