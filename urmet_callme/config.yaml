@@ -1,5 +1,5 @@
 name: Urmet CallMe (Unofficial)
-version: "1.6.0"
+version: "1.6.1"
 slug: urmet_callme
 description: Control your Urmet intercom from Home Assistant
 url: "https://github.com/a-blaho/ha-urmet-callme"
@@ -10,8 +10,9 @@ arch:
 startup: application
 boot: auto
 # Ingress: serves the go2rtc camera UI when video is on (blank otherwise) through HA's authenticated
-# proxy (src/ingress.ts binds INGRESS_PORT on 0.0.0.0). Also raises the security rating. panel_* add a
-# sidebar entry.
+# proxy. Under host networking the port is on every interface, so src/ingress.ts (INGRESS_PORT)
+# serves the proxy's address only and refuses every other. Also raises the security rating.
+# panel_* add a sidebar entry.
 ingress: true
 ingress_port: 8098
 panel_icon: mdi:door-open
@@ -22,8 +23,10 @@ init: true
 # Host networking so go2rtc sees the real LAN interface and advertises a REACHABLE WebRTC ICE
 # candidate for video, giving the low-latency direct-UDP path. In bridge mode the WebRTC media has to
 # traverse Docker NAT and frequently falls back to laggy TCP. Video-only concern; door-open/doorbell
-# don't need it. go2rtc binds its ports (1984/8554/8555) directly on the host, so no `ports:` mapping
-# is declared (under host networking it would be ignored and only render a non-functional Network tab).
+# don't need it. The ports bind directly on the host, so no `ports:` mapping is declared (under host
+# networking it would be ignored and only render a non-functional Network tab): the API port (1984) is
+# the add-on's filter in front of go2rtc's API, which has no port of its own (src/go2rtcGate.ts),
+# RTSP (8554) listens on 127.0.0.1 only, WebRTC (8555) on every interface.
 host_network: true
 # Announcements (2Voice): spoken messages are rendered by one of Home Assistant's TTS engines, which
 # needs the Core API (POST /api/tts_get_url, and GET /api/states to find an engine).
@@ -31,7 +34,8 @@ homeassistant_api: true
 services:
   - mqtt:need
 # Only the options most users touch are listed here (shown in the UI by default). Every other schema
-# entry is optional with its default in src/index.ts, and appears under "Show unused optional
+# entry is optional with its default in src/config.ts (which checks each value against the same
+# bounds as the schema below: keep the two in step), and appears under "Show unused optional
 # configuration options" for the few setups that need it.
 options:
   email: ""

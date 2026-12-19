@@ -21,6 +21,8 @@ one as a Home Assistant entity over MQTT.
   entities (a door and, where fitted, a gate per entrance). A press releases the latch momentarily
   (a buzz-open); there is no locked/unlocked state to read back, so it is a stateless button rather
   than a lock.
+- **Activations.** Where the official app lists them (a staircase light, a second lock, a garden
+  light), each becomes a `button` entity too, on intercoms new enough to have them.
 - **Doorbell events.** Each panel gets a `device_class: doorbell` **event** entity that fires when
   the panel rings, so automations can react (notify, turn on a camera, run a scene). Requires the
   indoor monitor set to "remote" (see the add-on docs). Notification only - the add-on never answers.
@@ -28,12 +30,16 @@ one as a Home Assistant entity over MQTT.
   Assistant, viewed with the WebRTC Camera card, with a "hang up" button per camera place. Off by
   default; enable with `video: true`. Talking back from the card is experimental
   (`two_way_audio: true`).
+- **Announcements.** Speak a message through any of Home Assistant's text-to-speech engines, or play
+  an audio file, out of an entrance panel ("Leave the parcel at the door"): a `notify` entity per
+  2Voice place and, with video on, per Ipercom camera.
 - **2Voice support.** Non-Ipercom 2Voice systems open the door a different way (an in-call tone);
   when a 2Voice system is detected, door/gate unlock and a "ready" pre-warm button appear
   automatically - no option to set. With video on, door and gate work on the live camera call, and a
   "next camera" button switches between the station's entrance panels.
 - **Camera panel.** When video is enabled, a page in the Home Assistant sidebar (via ingress) shows
   the live camera view. With video off it is blank - entity states and the add-on log report status.
+  While the add-on cannot work (not configured, not connected yet, login refused) the page says why.
 - **Local MQTT, cloud control.** Entities are published via Home Assistant's MQTT discovery; the door
   and doorbell commands travel over Urmet's own cloud/SIP path, the same one the app uses.
 
@@ -60,10 +66,12 @@ Full setup, all options, the camera card configuration, and 2Voice details are i
 ```
 urmet_callme/        the Home Assistant add-on (this is the whole product)
   src/               TypeScript source
+  video-recv/        the two liblinphone media helpers (C) and their tests
   config.yaml        add-on manifest
   Dockerfile         image build
   DOCS.md            add-on documentation
   CHANGELOG.md       version history
+CLAUDE.md            developer notes: the modules and the rules behind them
 repository.yaml      HA add-on repository descriptor
 LICENSE              GPLv3
 ```
@@ -77,10 +85,13 @@ npm test            # node:test unit tests (src/**/*.test.ts, not shipped in the
 npm run build       # dist/ as the image builds it
 ```
 
-CI (`.github/workflows/ci.yml`) runs those plus a compile of the two liblinphone helpers on Ubuntu
-24.04, a config.yaml/package.json/CHANGELOG version check and shellcheck, on every pull request and
-push to `main`. Images are built and pushed only by a `v<version>` tag (`builder.yml`), which must
-match `config.yaml`. To try a change on your own Home Assistant first, see `urmet_callme/deploy-local.sh`.
+CI (`.github/workflows/ci.yml`) runs those on every pull request and push to `main`, and also
+compiles the two liblinphone helpers on Ubuntu 24.04 and runs their unit tests and whole calls
+against stand-ins for Urmet's server, a panel and a station; checks that config.yaml, package.json
+and the CHANGELOG agree on the version; runs shellcheck; and builds the image on both architectures
+without pushing it. Images are built and pushed only by a `v<version>` tag (`builder.yml`), which
+must match `config.yaml`. To try a change on your own Home Assistant first, see
+`urmet_callme/deploy-local.sh`.
 
 ## License
 
@@ -94,9 +105,12 @@ The container image installs these unmodified from the distribution / upstream a
 source is available from the upstreams below (and, for the Ubuntu packages, from Ubuntu's source
 mirrors):
 
-- **liblinphone / mediastreamer2 / ortp / belle-sip / bctoolbox** - GPLv3 - https://gitlab.linphone.org/BC/public
-- **FFmpeg** (built with **libx264**; used for announcement clips only, not for the camera) - GPL (x264 is GPLv2+) - https://ffmpeg.org · https://www.videolan.org/developers/x264.html
-- **Opus** (libopus; the camera's sound on its way to the viewer) - BSD-3-Clause - https://opus-codec.org
+- **liblinphone / mediastreamer2 / ortp / belle-sip / bctoolbox** - GPLv3 -
+  https://gitlab.linphone.org/BC/public
+- **FFmpeg** (built with **libx264**; used for announcement clips only, not for the camera) - GPL
+  (x264 is GPLv2+) - https://ffmpeg.org · https://www.videolan.org/developers/x264.html
+- **Opus** (libopus; the camera's sound on its way to the viewer) - BSD-3-Clause -
+  https://opus-codec.org
 - **openh264** (Cisco) - BSD-2-Clause + patent grant - https://github.com/cisco/openh264
 - **go2rtc** - MIT - https://github.com/AlexxIT/go2rtc
 - **Node.js** and the npm dependencies in `urmet_callme/package.json`, plus the base image and its

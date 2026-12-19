@@ -13,9 +13,12 @@
  *   - the PCM-tap sound card: a PLAYBACK writer that hands the decoded audio to the camera publisher
  *     (campub.h) with level diagnostics, and a CAPTURE reader that pumps ticker-paced silence, an
  *     announcement clip from the talk FIFO, or the viewer's live microphone (both talkout.h)
- *   - lp_create_core(): data dirs, callbacks, User-Agent, DTMF as SIP INFO, TLS-only transport,
- *     headless video, the H.264 tap registered as the decoder, the video policy, certificate policy,
- *     the stable +sip.instance id, start, the sound card as the device, G.711 forced, and the account
+ *   - the quiet card: a CAPTURE reader of silence alone, every call's with LpSetup.quiet_capture, and
+ *     lp_give_sound(), which gives the PCM-tap card's capture to the one call the sound is for
+ *   - lp_create_core(): data dirs, callbacks, User-Agent, tones in the call's sound (RFC 2833),
+ *     TLS-only transport, headless video, the H.264 tap registered as the decoder, the video policy,
+ *     certificate policy, the stable +sip.instance id, start, the sound cards as the devices, G.711
+ *     forced, and the account
  *   - lp_wait_registered(): pump the core until the registration settles
  * Everything here was duplicated line for line between the two helpers before (2026-11).
  */
@@ -36,6 +39,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 #include "talkout.h"
 #include "h264tap.h"
@@ -50,6 +56,13 @@ static const char *lp_realm(void) {
   const char *r = getenv("SIP_REALM");
   return (r && *r) ? r : "sip.urmet.com";
 }
+
+/* The authorities a server's certificate is checked against (lp_create_core): the system's bundle,
+ * which the ca-certificates package brings up to date at every image build. The library has to be
+ * told. Left to itself it looks for a bundle of its own at /usr/share/linphone/linphone/rootca.pem;
+ * Ubuntu's package puts that file one directory up, so nothing is loaded and no server at all is
+ * accepted (test/tls_check.sh then fails its first case). */
+#define LP_ROOT_CA "/etc/ssl/certs/ca-certificates.crt"
 
 static MSFactory *g_factory = NULL;        /* stashed for the sound-card filter factories */
 static const char *lp_talk_env = NULL;     /* env var naming the announcement FIFO (talkout.h) */
@@ -240,6 +253,7 @@ typedef struct {
   int started;       /* first process() done (start_ms may legitimately be 0: the ticker starts there) */
   uint64_t start_ms; /* ticker time at the first process() */
   int64_t produced;  /* frames produced so far (per channel) */
+  int quiet;         /* the quiet card's: silence only, and neither FIFO is opened (lp_give_sound) */
   TalkIn talk;       /* announcement FIFO (talkout.h) */
   MicIn mic;         /* live microphone FIFO (talkout.h) */
 } AudioSrc;
@@ -257,8 +271,13 @@ static void aread_process(MSFilter *f) {
   AudioSrc *s = (AudioSrc *)f->data;
   uint64_t now = f->ticker->time;
   if (!s->started) {
-    talkin_open(&s->talk, lp_talk_env ? lp_talk_env : "", s->rate, s->nch);
-    micin_open(&s->mic, lp_mic_env, s->rate, s->nch);
+    if (s->quiet) {
+      TAP_LOG("[atap] capture: silence only, on the quiet card (this call is not the one the "
+              "announcements and the microphone are for)\n");
+    } else {
+      talkin_open(&s->talk, lp_talk_env ? lp_talk_env : "", s->rate, s->nch);
+      micin_open(&s->mic, lp_mic_env, s->rate, s->nch);
+    }
     s->started = 1;
     s->start_ms = now;
     return;
@@ -346,6 +365,38 @@ static MSSndCard *pcm_new(void) {
 }
 static void pcm_detect(MSSndCardManager *m) { ms_snd_card_manager_add_card(m, pcm_new()); }
 
+/* The quiet card: a CAPTURE reader that pumps the same ticker-paced silence and opens neither FIFO.
+ * The FIFOs are one per process, and a FIFO's reader takes whatever a writer puts in it. recv.c can
+ * have two sessions with running media at once (a doorbell ring shown with early media, and a camera
+ * call to another panel): each one's capture opened both FIFOs, so an announcement's clip, or the
+ * viewer's voice, went to whichever read it first, the ring on view included, at a panel nobody had
+ * answered, and the clip's end was counted for the announcement all the same. With
+ * LpSetup.quiet_capture this card is every call's capture device, and the includer gives the PCM-tap
+ * card's capture to the one call the sound is for (lp_give_sound). */
+static MSFilter *quiet_create_reader(MSSndCard *card) {
+  (void)card;
+  MSFilter *f = ms_factory_create_filter_from_desc(g_factory, &aread_desc);
+  if (f) ((AudioSrc *)f->data)->quiet = 1;
+  return f;
+}
+static MSSndCard *quiet_new(void);
+static MSSndCard *quiet_duplicate(MSSndCard *obj) { (void)obj; return quiet_new(); }
+static void quiet_detect(MSSndCardManager *m);
+static MSSndCardDesc quiet_card_desc = {
+    .driver_type = "PCMQuiet",
+    .detect = quiet_detect,
+    .create_reader = quiet_create_reader,
+    .duplicate = quiet_duplicate,
+};
+static MSSndCard *quiet_new(void) {
+  MSSndCard *card = ms_snd_card_new(&quiet_card_desc);
+  if (card->name) ms_free(card->name);
+  card->name = ms_strdup("pcmquiet");
+  card->capabilities = MS_SND_CARD_CAP_CAPTURE;
+  return card;
+}
+static void quiet_detect(MSSndCardManager *m) { ms_snd_card_manager_add_card(m, quiet_new()); }
+
 /* ---- Core setup ---- */
 typedef struct {
   const char *tag;        /* "[recv]" / "[station]" for the log lines */
@@ -358,6 +409,8 @@ typedef struct {
   int auto_initiate;      /* offer video on outgoing calls */
   int debug;              /* our per-second diagnostics, plus liblinphone's warnings */
   int trace;              /* liblinphone's full trace: a hundred lines a second, drowns the add-on log */
+  int quiet_capture;      /* every call captures silence (the quiet card) unless given the sound
+                             (lp_give_sound): a helper with more than one session at a time */
 } LpSetup;
 
 /* Auth + registration of one SIP account on the core (the modern LinphoneAccount API; the deprecated
@@ -391,23 +444,70 @@ static void lp_add_account(LinphoneCore *lc, const char *tag, const char *user, 
   TAP_LOG("%s registering %s over %s ...\n", tag, identity, server);
 }
 
+/* liblinphone's own lines (its warnings and errors at debug, everything with the trace) go to stderr,
+ * which the control plane passes on to the log (proc.ts relayToLog), in bctoolbox's own format. Left
+ * to itself the library wrote all but its errors to stdout, where the helper's machine lines are read
+ * (helperProtocol.ts): a line of its with a line break in it (what a peer sent) made a line of its
+ * own there, which could read as one. */
+static void lp_log_line(const char *domain, BctbxLogLevel level, const char *fmt, va_list args) {
+  const char *name = level == BCTBX_LOG_DEBUG     ? "debug"
+                     : level == BCTBX_LOG_TRACE   ? "trace"
+                     : level == BCTBX_LOG_MESSAGE ? "message"
+                     : level == BCTBX_LOG_WARNING ? "warning"
+                     : level == BCTBX_LOG_ERROR   ? "error"
+                     : level == BCTBX_LOG_FATAL   ? "fatal"
+                                                  : "log";
+  struct timeval tv;
+  gettimeofday(&tv, NULL);
+  struct tm tm;
+  localtime_r(&tv.tv_sec, &tm);
+  flockfile(stderr);
+  fprintf(stderr, "%04d-%02d-%02d %02d:%02d:%02d:%03d %s-%s-", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+          tm.tm_hour, tm.tm_min, tm.tm_sec, (int)(tv.tv_usec / 1000), domain ? domain : "bctbx", name);
+  vfprintf(stderr, fmt, args);
+  fputc('\n', stderr);
+  fflush(stderr);
+  funlockfile(stderr);
+}
+
+/* Called by each helper first thing, before any other call into the library. Two handlers: the
+ * default one, which renders every line from now on, and the one the core puts back when it is
+ * created, which liblinphone 5.2.0 sets with this deprecated call (measured: with the first alone,
+ * the core's creation put stdout back). One line still goes to stdout: the library's own at its
+ * load, before main(), a fixed warning about belle-sip's object pool, which carries nothing from
+ * outside. video-recv/test/recv_check.mjs and station_check.mjs hold the rest. */
+static void lp_log_to_stderr(void) {
+  bctbx_set_log_handler(lp_log_line);
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+  linphone_core_set_log_handler(lp_log_line);
+#pragma GCC diagnostic pop
+}
+
 static LinphoneCore *lp_create_core(const LpSetup *s, LinphoneCoreCbs *cbs) {
   LinphoneFactory *factory = linphone_factory_get();
   g_lp_debug = s->debug;
   g_tap_debug = s->debug;
   TAP_LOG("%s the camera is relayed to go2rtc as two independent streams: video as received, sound as Opus\n",
           s->tag);
-  /* liblinphone's own log: its warnings and errors at debug (a failed REGISTER, a refused SRTP, a
-   * codec mismatch say why in there), the full message trace only when asked for by name - at
-   * ~100 lines/s it pushed the add-on's own lines out of the Supervisor log window in under a minute. */
+  /* liblinphone's own log, on stderr (lp_log_line): its warnings and errors at debug (a failed
+   * REGISTER, a refused SRTP, a codec mismatch say why in there), the full message trace only when
+   * asked for by name - at ~100 lines/s it pushed the add-on's own lines out of the Supervisor log
+   * window in under a minute. */
   if (s->trace || s->debug) {
     LinphoneLoggingService *ls = linphone_logging_service_get();
     linphone_logging_service_set_log_level(ls, s->trace ? LinphoneLogLevelDebug : LinphoneLogLevelWarning);
   }
 
   /* Give liblinphone writable dirs; otherwise it errors opening its sqlite DB, which can stall the
-   * core's global-state transition (and thus registration) in a container. */
+   * core's global-state transition (and thus registration) in a container. The directory has to be
+   * there: without it the core stays in "starting up" and registers nothing, with one warning of
+   * liblinphone's about a database to show for it. So it is made here (its last level; the control
+   * plane makes it too), and a directory that cannot be made is said. */
   const char *datadir = (s->data_dir && *s->data_dir) ? s->data_dir : "/tmp/lp";
+  if (mkdir(datadir, 0700) != 0 && errno != EEXIST)
+    TAP_LOG("%s the data directory %s cannot be made (%s): liblinphone will not start without it\n", s->tag,
+            datadir, strerror(errno));
   linphone_factory_set_data_dir(factory, datadir);
   linphone_factory_set_config_dir(factory, datadir);
   linphone_factory_set_cache_dir(factory, datadir);
@@ -416,12 +516,16 @@ static LinphoneCore *lp_create_core(const LpSetup *s, LinphoneCoreCbs *cbs) {
   LinphoneCore *lc = linphone_factory_create_core_3(factory, NULL, NULL, NULL);
   linphone_core_add_callbacks(lc, cbs);
 
+  /* No receipts for messages. Left to itself liblinphone answers every text message it receives
+   * with a delivery notification, a MESSAGE of its own (message/imdn+xml) to whoever sent it. The
+   * official app switches that off (its liblinphone settings, res/raw/linphonerc_factory_v1:
+   * im_notif_policy=none). The messages that reach a helper are a gateway's replies to the control
+   * plane's requests (recv.c on_message), and a receipt for one is a request no gateway asked for:
+   * until 1.6.1 one went out for every camera call. */
+  linphone_im_notif_policy_clear(linphone_core_get_im_notif_policy(lc));
+
   /* The official app's User-Agent (the 2Voice station may gate outgoing calls on it). */
   linphone_core_set_user_agent(lc, "UrmetCallForwarding-Android", NULL);
-  /* DTMF as SIP INFO, not RFC 2833 -- what the 2Voice station acts on (door/gate/next/open-audio). */
-  linphone_core_set_use_info_for_dtmf(lc, TRUE);
-  linphone_core_set_use_rfc2833_for_dtmf(lc, FALSE);
-
   /* A fresh in-memory core has TLS transport disabled (tls_port=0), so a transport=tls REGISTER
    * never binds a channel. Enable TLS on a random port; drop UDP/TCP. */
   LinphoneTransports *tr = linphone_factory_create_transports(factory);
@@ -446,6 +550,8 @@ static LinphoneCore *lp_create_core(const LpSetup *s, LinphoneCoreCbs *cbs) {
   g_factory = linphone_core_get_ms_factory(lc);
   ms_factory_register_filter(g_factory, &tap_desc);
   ms_snd_card_manager_register_desc(ms_factory_get_snd_card_manager(g_factory), &pcm_card_desc);
+  if (s->quiet_capture)
+    ms_snd_card_manager_register_desc(ms_factory_get_snd_card_manager(g_factory), &quiet_card_desc);
 
   LinphoneVideoActivationPolicy *vap = linphone_factory_create_video_activation_policy(factory);
   linphone_video_activation_policy_set_automatically_accept(vap, s->want_video && s->accept_video);
@@ -453,9 +559,23 @@ static LinphoneCore *lp_create_core(const LpSetup *s, LinphoneCoreCbs *cbs) {
   linphone_core_set_video_activation_policy(lc, vap);
   linphone_video_activation_policy_unref(vap);
 
-  /* The panel's TLS cert chain isn't ours to validate. */
-  linphone_core_verify_server_certificates(lc, FALSE);
-  linphone_core_verify_server_cn(lc, FALSE);
+  /* The server's certificate is checked, its chain and its name, as the official app checks it
+   * (LinphoneCoreConfigurator.java:93: it hands the library a bundle of public authorities and
+   * leaves both checks on) and as the control plane's own SIP client does. Both were switched off
+   * here, for "the panel's chain"; but no connection of a helper ends at a panel. There are two:
+   * the registration's, to the registrar, and one a call opens for its own requests (a keyframe
+   * request, a door tone, the BYE) to the node its route names, sips:sip1.urmet.com or sip2, when
+   * none is open yet (21 of the 60 calls in the log of the installation measured). Both ends
+   * present a public certificate for *.urmet.com. Unchecked, whoever stands between the add-on
+   * and Urmet is taken for the server, and reads and rewrites the accounts' registrations and
+   * every call's requests: on 2Voice, the door tones. Do not switch either check off again;
+   * test/tls_check.sh holds them, case by case. */
+  if (access(LP_ROOT_CA, R_OK) != 0)
+    TAP_LOG("%s no certificate authorities at %s (%s): no server can be verified, so none will be "
+            "connected to\n", s->tag, LP_ROOT_CA, strerror(errno));
+  linphone_core_set_root_ca(lc, LP_ROOT_CA);
+  linphone_core_verify_server_certificates(lc, TRUE);
+  linphone_core_verify_server_cn(lc, TRUE);
 
   /* STABLE RFC 5626 instance id. liblinphone keeps its `+sip.instance` UUID in `[misc] uuid` and
    * mints a random one when it is missing -- and our config lives in a /tmp dir the container wipes,
@@ -467,18 +587,72 @@ static LinphoneCore *lp_create_core(const LpSetup *s, LinphoneCoreCbs *cbs) {
 
   linphone_core_start(lc);
 
-  /* Route audio to our PCM-tap card (reload so detection picks up the registered desc). */
+  /* TONES GO OUT IN THE CALL'S SOUND (RFC 2833 events), not as requests inside the call (SIP INFO).
+   * That is what the helpers have sent in every release, and not what this code used to say: it
+   * asked for "INFO, not RFC 2833" before the core's start, where liblinphone 5.2 ignores these
+   * two setters without a word, so the library's defaults ruled (measured 2026-12: the getters
+   * read "INFO off, RFC 2833 on" right after the setters, and a stand-in station got every tone
+   * in the call's sound and no INFO; test/station_check.mjs holds that). A 2Voice station acts on
+   * tones sent this way: door and gate were confirmed on one with such a build (1.0.15).
+   * The official apps send theirs differently, and differently from each other: the legacy app as
+   * INFO only, CallMe Five as both (use_info and use_rfc2833 in the liblinphone settings each
+   * ships). So what a station makes of an INFO, alone or next to the tone in the sound, is not
+   * known here, and nobody who works on this owns a station: one that acted on both would open
+   * twice, or step two cameras on. The setting is therefore made explicit as what has been
+   * running, here, after the start, where it takes effect. Do not change it without a station to
+   * try it on. */
+  linphone_core_set_use_info_for_dtmf(lc, FALSE);
+  linphone_core_set_use_rfc2833_for_dtmf(lc, TRUE);
+
+  /* A CALL'S SOUND AND PICTURE ON PORTS OF THEIR OWN. Left to itself liblinphone takes every
+   * call's sound on port 7078 and its picture on 9078, whoever runs it. The add-on runs one
+   * helper for the Ipercom cameras and one per 2Voice place, all on the host's network, and a
+   * second one that gets a call while another has one binds the same two ports (the library
+   * opens them shared): the system then hands each packet to one of the two as it pleases.
+   * Measured 2026-12 with two helpers and a stand-in panel at each, a call up at both: the two
+   * viewers got each other's panel, or one of them no picture at all. Until 1.6.1 that needed
+   * two 2Voice places with a call each at the same time (two cameras viewed, or a door pressed
+   * at one place while the other's camera is on); with the cameras of both families on one
+   * account it is two cards on one dashboard. The official app asks for ports picked at random
+   * (CallMeSdk.makeLinphoneCoreConfiguration: -1 for both); so do the helpers, after the start,
+   * where settings take. test/recv_check.mjs holds it: two helpers, a call each, at once. */
+  linphone_core_set_audio_port(lc, -1 /* LC_SIP_TRANSPORT_RANDOM */);
+  linphone_core_set_video_port(lc, -1);
+
+  /* NO SOUNDS OF THE LIBRARY'S OWN. liblinphone is a phone: it rings its owner for a call that
+   * comes in (a ring file, played for as long as the call rings), and it tells them how a call
+   * went (a busy tone for one that is refused, two beeps at one's end). It plays all of that on
+   * the playback device, which here is the tap on the way to the camera's viewer. Measured 2026-12
+   * against a stand-in station: a 2Voice camera whose call was placed again (a camera switch with
+   * the audio open) had the two beeps in its sound at each hang-up and the busy tone, at full
+   * level, for each try the station refused; the graph of the last tone then ran on until the next
+   * call was up, so a helper that had made one call never idled again; and the ring file was
+   * decoded through every doorbell ring that is held. Nobody listens here: all of it is off, set
+   * after the start (as the tone mode above). test/station_check.mjs holds that a viewer gets no
+   * sound while no call's media is up; the ring file's player reaches no viewer (its sound has
+   * another format) and so shows in the library's own log only. */
+  linphone_core_set_ring(lc, NULL);
+  linphone_core_set_ringback(lc, NULL);
+  linphone_config_set_int(linphone_core_get_config(lc), "sound", "tone_indications", 0);
+
+  /* Route audio to our PCM-tap card (reload so detection picks up the registered desc), and with
+   * quiet_capture every call's capture to the quiet card, until it is given the sound. */
   {
     linphone_core_reload_sound_devices(lc);
     const char **snd = linphone_core_get_sound_devices(lc);
+    const char *tap = NULL, *quiet = NULL;
     for (int i = 0; snd && snd[i]; i++) {
-      if (strstr(snd[i], "pcmtap")) {
-        linphone_core_set_playback_device(lc, snd[i]);
-        linphone_core_set_capture_device(lc, snd[i]);
-        TAP_LOG("%s audio devices -> %s (playback + capture)\n", s->tag, snd[i]);
-        break;
-      }
+      if (strstr(snd[i], "pcmtap")) tap = snd[i];
+      else if (strstr(snd[i], "pcmquiet")) quiet = snd[i];
     }
+    if (tap) {
+      linphone_core_set_playback_device(lc, tap);
+      linphone_core_set_capture_device(lc, s->quiet_capture && quiet ? quiet : tap);
+      TAP_LOG("%s audio devices -> playback %s, capture %s\n", s->tag, tap, s->quiet_capture && quiet ? quiet : tap);
+    }
+    if (s->quiet_capture && !quiet)
+      TAP_LOG("%s the quiet sound card is missing: every call takes the announcements and the microphone\n",
+              s->tag);
   }
 
   /* NO echo cancellation, no echo limiter. liblinphone turns its echo canceller on by default, as a
@@ -527,6 +701,35 @@ static LinphoneCore *lp_create_core(const LpSetup *s, LinphoneCoreCbs *cbs) {
 
   lp_add_account(lc, s->tag, s->user, s->pass, 1);
   return lc;
+}
+
+/* Give this call the PCM-tap card's capture (an announcement's clip, the viewer's microphone), with
+ * LpSetup.quiet_capture: every other call captures silence. The device is the call's own, kept by
+ * liblinphone for every graph it builds for the call from here (its answer, a re-INVITE that opens
+ * its audio); a call whose graph runs already gets its capture swapped, with no request on the wire.
+ * Asked again for a call that has it, it does nothing. 1 = the call has it. */
+static inline int lp_has_sound(LinphoneCall *call) {
+  const LinphoneAudioDevice *d = linphone_call_get_input_audio_device(call);
+  const char *driver = d ? linphone_audio_device_get_driver_name(d) : NULL;
+  return driver && strcmp(driver, "PCMTap") == 0;
+}
+static inline int lp_give_sound(LinphoneCore *lc, LinphoneCall *call, const char *tag) {
+  if (lp_has_sound(call)) return 1;
+  bctbx_list_t *all = linphone_core_get_extended_audio_devices(lc);
+  LinphoneAudioDevice *tap = NULL;
+  for (bctbx_list_t *it = all; it && !tap; it = bctbx_list_next(it)) {
+    LinphoneAudioDevice *d = (LinphoneAudioDevice *)bctbx_list_get_data(it);
+    const char *driver = linphone_audio_device_get_driver_name(d);
+    if (driver && strcmp(driver, "PCMTap") == 0 &&
+        (linphone_audio_device_get_capabilities(d) & LinphoneAudioDeviceCapabilityRecord))
+      tap = d;
+  }
+  if (tap) linphone_call_set_input_audio_device(call, tap);
+  bctbx_list_free_with_data(all, (bctbx_list_free_func)linphone_audio_device_unref);
+  const int ok = lp_has_sound(call);
+  if (ok) TAP_LOG("%s the call has the sound card: announcements and the microphone go to it\n", tag);
+  else TAP_LOG("%s the call could not be given the sound card: no announcement or microphone on it\n", tag);
+  return ok;
 }
 
 /* Pump the core until `*ok` or `*failed` is set by the registration callback, or `ms` elapse.

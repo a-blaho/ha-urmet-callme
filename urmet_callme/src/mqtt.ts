@@ -1,21 +1,25 @@
 // MQTT bridge: publishes Home Assistant MQTT-discovery entities and routes their command topics.
 //   button  one per openable relay (door/gate of each IPERCOM entrance, and of each entrance a 1760
 //           2Voice station lists on new enough firmware; door + gate in-call tones per 2Voice place),
-//           plus per place "ready" (2Voice pre-warm), "hang up" and "next camera" when video is on
+//           plus per place "ready" (2Voice pre-warm), "hang up" and "next camera" when video is on,
+//           and one per activation a place lists (the app's activations: a staircase light...)
 //   event   one doorbell per entrance/panel (device_class doorbell), firing `ring`
 //   notify  announcements: one per 2Voice place, and one per Ipercom camera when video is on
 //   switch  two-way audio: one "microphone" per camera, whether the panel hears a viewer's microphone
 //           (the app's microphone button: on only during a camera call, off again when it ends)
 // The strike is momentary with no state feedback, so a stateless button models it (no lock state).
+// Some of these exist only while an add-on option is on (OPTIONAL_KINDS): with the option off they
+// are not published, and the ones an earlier run left with the broker are removed.
 import mqtt, { IClientOptions, MqttClient } from "mqtt";
 import { Announcer, type TalkTarget } from "./announce.js";
 import { CallMe } from "./callme.js";
 import { DoorbellRing } from "./doorbell.js";
-import { Door } from "./ipercom.js";
+import { Activation, Door } from "./ipercom.js";
 import { logger } from "./logger.js";
 import { uriUser } from "./sipClient.js";
+import type { Broker } from "./supervisor.js";
 import { TwoVoiceDoor, TwoVoiceStation } from "./twoVoiceStation.js";
-import { canonTopo, sanitize } from "./util.js";
+import { canonTopo, reasonOf, sanitize } from "./util.js";
 
 const log = logger("mqtt");
 
@@ -43,7 +47,6 @@ export interface IpercomAnnounceCam {
   placeId: string;
   topologicalCode: string; // with placeId, the entity's stable id
   name: string; // the camera (entrance panel)
-  placeName: string; // the HA device it belongs to
   target: TalkTarget;
 }
 
@@ -53,8 +56,6 @@ export interface MicrophoneSwitch {
   uid: string; // the entity's unique id
   name: string; // the camera (entrance panel)
   placeId: string;
-  deviceName: string; // the HA device it joins
-  model: string;
   isOn(): boolean;
   set(on: boolean): void; // ask for a state; isOn() then says what it is (on is refused without a call)
 }
@@ -63,7 +64,6 @@ export interface MicrophoneSwitch {
 export interface HangupPlace {
   placeId: string;
   name: string;
-  model: string; // the place device's model string, so the entity joins the place's existing device
 }
 
 /** The subset of MqttClient the bridge uses; a test substitutes a fake through `options.connect`. */
@@ -73,36 +73,156 @@ export interface MqttLike {
   subscribe(topic: string): unknown;
   on(event: "connect", cb: () => void): unknown;
   on(event: "error", cb: (e: Error) => void): unknown;
-  on(event: "message", cb: (topic: string, payload: Buffer) => void): unknown;
+  on(event: "close", cb: () => void): unknown;
+  on(event: "message", cb: (topic: string, payload: Buffer, packet?: { retain?: boolean }) => void): unknown;
   once(event: "connect", cb: () => void): unknown;
   endAsync(): Promise<unknown>;
 }
 
 type CommandHandler = (payload: string) => void | Promise<void>;
 
+// The name the app gives the activation a 1760/16 station lists by default (`A-007`) on its screens
+// (`ActivationViewHolder.bind`, `LightAdapter`, from its strings `default_activation_1760_16` and
+// `Activation_A007_Placeholder_Lights`): what it switches.
+const DEFAULT_ACTIVATION = "A-007";
+
+/** An activation's name in Home Assistant: the place's, as the app shows it (its default one by
+ *  what it switches), or its number when the place gives it none. */
+export function activationName(a: Pick<Activation, "id" | "name">): string {
+  if (a.name === DEFAULT_ACTIVATION) return "Staircase light";
+  return a.name.trim() || `Activation ${a.id}`;
+}
+type Component = "button" | "event" | "notify" | "switch";
+
+/** The add-on options that decide whether some entities exist at all (default: all on). */
+export interface EntityOptions {
+  doorbell: boolean; // the doorbell events
+  video: boolean; // hang up, next camera, an Ipercom camera's announcements
+  twoWayAudio: boolean; // with video: the microphone switches
+}
+
+/** A kind of entity that an option can switch off, as it shows in a discovery topic. */
+interface OptionalKind {
+  component: Component;
+  /** Whether a unique id (the ids are built where the entity is published, below) is of this kind. */
+  is(uid: string): boolean;
+  off(o: EntityOptions): boolean;
+  why: string; // for the log, when one is removed
+  /** What the entity keeps with the broker besides its discovery config. */
+  retained?(uid: string): string[];
+}
+
+// Every kind of entity that depends on an option. A 2Voice place's announcements are not among
+// them: they play on the station call, video or not, and so do its door, gate and "ready" buttons.
+const OPTIONAL_KINDS = {
+  doorbell: {
+    component: "event",
+    is: (uid) => uid.endsWith("_doorbell"),
+    off: (o) => !o.doorbell,
+    why: "the doorbell option is off",
+  },
+  cameraButton: {
+    component: "button",
+    is: (uid) => uid.endsWith("_hangup") || uid.endsWith("_next_camera"),
+    off: (o) => !o.video,
+    why: "video is off",
+  },
+  cameraAnnounce: {
+    component: "notify",
+    is: (uid) => uid.endsWith("_announce") && !uid.endsWith("_2voice_announce"),
+    off: (o) => !o.video,
+    why: "video is off",
+  },
+  microphone: {
+    component: "switch",
+    is: (uid) => uid.endsWith("_microphone"),
+    off: (o) => !o.twoWayAudio || !o.video,
+    why: "two-way audio is off",
+    retained: (uid) => [`urmet/callme/${uid}/state`],
+  },
+} satisfies Record<string, OptionalKind>;
+type OptionalKindName = keyof typeof OPTIONAL_KINDS;
+
+/** What goes wrong with the broker, in the log once for a run of the same failure. MQTT.js tries
+ *  again every second, and a broker that refuses the login (a wrong mqtt_password) would otherwise
+ *  write a line a second for as long as the add-on runs. How often it came is said when the run
+ *  ends (another failure, or a connection), and every ten minutes while it lasts. */
+export class FailureLog {
+  static readonly REMIND_MS = 10 * 60_000;
+  private reason = "";
+  private repeats = 0;
+  private since = 0;
+
+  constructor(private now: () => number = Date.now) {}
+
+  seen(reason: string): void {
+    if (reason !== this.reason) {
+      this.tell();
+      this.reason = reason;
+      this.since = this.now();
+      log.error(`MQTT error: ${reason}`);
+      return;
+    }
+    this.repeats++;
+    if (this.now() - this.since >= FailureLog.REMIND_MS) {
+      this.tell("; still trying");
+      this.since = this.now();
+    }
+  }
+
+  /** Connected: a failure that comes after this is a new one. */
+  over(): void {
+    if (!this.reason) return;
+    this.tell();
+    this.reason = "";
+    log.info("MQTT: connected to the broker");
+  }
+
+  private tell(more = ""): void {
+    if (this.repeats)
+      log.error(`MQTT error: ${this.reason} (${this.repeats} more time${this.repeats === 1 ? "" : "s"}${more})`);
+    this.repeats = 0;
+  }
+}
+
 export class MqttBridge {
   private client!: MqttLike;
+  private failure = new FailureLog();
   private handlers = new Map<string, CommandHandler>(); // command_topic -> what a message there does
   private doorbells: Doorbell[] = [];
   private micStates: (() => void)[] = []; // per microphone switch: publish its state
+  private ruledOut: Set<OptionalKindName>; // the kinds the options switch off
+  // The places some entity starts something at, and what was last said of each (reportPlace).
+  private shown = new Map<string, boolean | undefined>();
   private counts = { relays: 0, tvRelays: 0 };
+  private stopped = false; // stop() was called: nothing is published from then on
   private availTopic = "urmet/callme/availability";
   private prefix: string; // HA MQTT-discovery topic prefix (default "homeassistant")
 
   constructor(
-    private url: string,
+    private broker: Broker,
     private options: {
-      username?: string;
-      password?: string;
       discoveryPrefix?: string;
+      /** The options an entity can depend on. One whose option is off is not published, and is
+       *  removed from Home Assistant if an earlier run left it there. Default: all on. */
+      entities?: EntityOptions;
       /** Test seam: builds the client. Defaults to mqtt.connect. */
-      connect?: (url: string, opts: IClientOptions) => MqttLike;
+      connect?: (opts: IClientOptions) => MqttLike;
     },
     private callme: CallMe,
     private twoVoice?: TwoVoiceStation, // present when 2Voice places are detected
     private announcer?: Announcer, // announcements (the `notify` entities)
   ) {
     this.prefix = options.discoveryPrefix || "homeassistant";
+    const entities = options.entities ?? { doorbell: true, video: true, twoWayAudio: true };
+    const names = Object.keys(OPTIONAL_KINDS) as OptionalKindName[];
+    this.ruledOut = new Set(names.filter((n) => OPTIONAL_KINDS[n].off(entities)));
+  }
+
+  /** Whether the options switch a kind of entity off. Its publisher then publishes none, and
+   *  removeRuledOut takes out the ones an earlier run left: the option alone decides, whoever asks. */
+  private isOff(kind: OptionalKindName): boolean {
+    return this.ruledOut.has(kind);
   }
 
   async start(
@@ -110,10 +230,14 @@ export class MqttBridge {
     twoVoiceDoors: TwoVoiceDoor[] = [],
     twoVoiceDoorbells: TwoVoiceDoorbell[] = [],
   ) {
-    const connect = this.options.connect ?? ((u, o) => mqtt.connect(u, o) as unknown as MqttClient);
-    this.client = connect(this.url, {
-      username: this.options.username,
-      password: this.options.password,
+    const connect = this.options.connect ?? ((o) => mqtt.connect(o) as unknown as MqttClient);
+    this.client = connect({
+      ...this.broker, // the address's parts: MQTT.js parses no address of ours (supervisor.ts: Broker)
+      // MQTT.js gives up for good on a broker that refuses the connection (a CONNACK with a reason
+      // code), unless told otherwise: a broker that is restarting, or whose logins are not loaded yet,
+      // would leave every entity unavailable until the add-on restarts. Asked again, as after a
+      // network fault, with the broker's reason in the log (once for a run of the same one: below).
+      reconnectOnConnackError: true,
       will: {
         topic: this.availTopic,
         payload: "offline",
@@ -123,23 +247,61 @@ export class MqttBridge {
     });
     // Re-assert availability on EVERY (re)connect. mqtt.js auto-reconnects after a network blip; the
     // broker fires our LWT "offline" on the drop, so without re-publishing "online" here the entities
-    // would stay unavailable after any reconnect until an add-on restart.
+    // would stay unavailable after any reconnect until an add-on restart. Not once the bridge has
+    // been stopped: a broker that comes back while the stop waits for it is sent the stop's
+    // "offline" again, and would hear "online" after it and keep that.
+    // What became of each attempt: a connection, or an error, or neither, when the broker closes the
+    // connection before it answers (a TLS port spoken to without TLS, a broker that drops a client it
+    // will not take): MQTT.js reports nothing but the close then, and tried again every second
+    // without a line in the log.
+    let answered = false;
     this.client.on("connect", () => {
+      answered = true;
+      this.failure.over();
+      if (this.stopped) return;
       this.client.publish(this.availTopic, "online", { retain: true });
+      this.reportPlaces(true);
     });
-    // Log (don't crash) on MQTT errors - mqtt.js keeps retrying; an unhandled 'error' would abort the
-    // whole add-on and take every entity offline.
-    this.client.on("error", (e) => log.error(`MQTT error: ${e.message}`));
+    // Log (don't crash) on MQTT errors - mqtt.js keeps retrying, a refused connection too (above); an
+    // unhandled 'error' would abort the whole add-on and take every entity offline.
+    this.client.on("error", (e) => {
+      answered = true;
+      this.failure.seen(reasonOf(e));
+    });
+    this.client.on("close", () => {
+      if (!answered && !this.stopped) this.failure.seen("the broker closed the connection before accepting it");
+      answered = false;
+    });
     await new Promise<void>((res) => this.client.once("connect", () => res()));
-    this.client.on("message", (t, p) => void this.onCommand(t, p.toString()));
+    // A message the broker kept (retain) is what it hands over at a subscribe, at this start and at
+    // every reconnect: on a discovery topic perhaps an entity to take out (removeRuledOut), on a
+    // command topic never a command. A press published with the retain flag would otherwise be
+    // pressed again at every start and every reconnect, long after it was made: a door opened with
+    // nobody there. Nor is an empty message a command: that is how a kept one is cleared.
+    this.client.on("message", (t, p, packet) => {
+      const payload = p.toString();
+      if (packet?.retain) {
+        if (!this.removeLeftover(t, payload) && payload && this.handlers.has(t))
+          log.warn(
+            `${t}: the broker keeps a message there, which is not taken for a command (only one sent ` +
+              "now is); clear it at the broker",
+          );
+        return;
+      }
+      if (payload) void this.onCommand(t, payload);
+    });
+    // A place that only receives calls can be acted on while it rings, and only then (reachable).
+    if (this.twoVoice) this.twoVoice.onRinging = () => this.reportPlaces();
     this.clearStaleDiscovery(doors);
     this.publishDoors(doors);
     this.publishTwoVoiceDoors(twoVoiceDoors);
     this.publishDoorbells(doors);
     this.publishTwoVoiceDoorbells(twoVoiceDoorbells);
+    this.removeRuledOut();
     log.info(
       `connected to broker; published ${this.counts.relays} IPERCOM + ${this.counts.tvRelays} 2Voice ` +
-        `button entities, ${this.doorbells.length} doorbell(s)`,
+        `button entities, ` +
+        (this.isOff("doorbell") ? "no doorbells (the doorbell option is off)" : `${this.doorbells.length} doorbell(s)`),
     );
   }
 
@@ -148,6 +310,23 @@ export class MqttBridge {
    *  `binary_sensor`; missed-calls was a `sensor` then an `event` (now removed entirely).
    *  Publish an empty retained payload to each old config topic. */
   private clearStaleDiscovery(doors: Door[]) {
+    const prefix = this.prefix;
+    const del = (topic: string) =>
+      this.client.publish(topic, "", { retain: true });
+    this.clearStaleDoors(doors);
+    for (const place of this.callme.places) {
+      const uid = sanitize(`urmet_${place.id}_missed_calls`);
+      del(`${prefix}/sensor/${uid}/config`); // old missed-calls sensor
+      del(`${prefix}/event/${uid}/config`); // removed missed-calls event
+      del(`urmet/callme/${uid}/state`);
+      del(`urmet/callme/${uid}/state/attr`);
+      del(`urmet/callme/${uid}/event`);
+    }
+  }
+
+  /** The entrances' part of clearStaleDiscovery: what older builds published for each relay and
+   *  doorbell. */
+  private clearStaleDoors(doors: Door[]) {
     const prefix = this.prefix;
     const del = (topic: string) =>
       this.client.publish(topic, "", { retain: true });
@@ -162,48 +341,94 @@ export class MqttBridge {
       del(`urmet/callme/${uid}/state`);
       del(`urmet/callme/${uid}/state/attr`);
     }
-    for (const place of this.callme.places) {
-      const uid = sanitize(`urmet_${place.id}_missed_calls`);
-      del(`${prefix}/sensor/${uid}/config`); // old missed-calls sensor
-      del(`${prefix}/event/${uid}/config`); // removed missed-calls event
-      del(`urmet/callme/${uid}/state`);
-      del(`urmet/callme/${uid}/state/attr`);
-      del(`urmet/callme/${uid}/event`);
-    }
   }
 
-  private deviceFor(placeId: string, name: string, model = MODEL_IPERCOM) {
+  /** A place's device in Home Assistant: named after the place, described by its family. Every entity
+   *  of a place gives exactly this. Home Assistant keeps one name per device and takes it from the
+   *  entity it heard of last, so with a second name in play (an Ipercom door's own, as it used to be)
+   *  the device's name was a matter of order. */
+  private deviceFor(placeId: string) {
+    const place = this.callme.places.find((p) => p.id === placeId);
     return {
       identifiers: [`urmet_${sanitize(placeId)}`],
-      name: `Urmet ${name}`,
+      name: `Urmet ${place?.name ?? placeId}`,
       manufacturer: "Urmet",
-      model,
+      model: place?.family === "twovoice" ? MODEL_TWOVOICE : MODEL_IPERCOM,
     };
   }
 
-  /** Publish one discovery config (retained) and, for a commandable entity, subscribe its command
-   *  topic and remember what a message there does. `uid` is the unique_id and names both topics, so
-   *  the ids older builds published stay stable. */
+  /** Publish one discovery config (retained) for an entity of a place, which is its device in Home
+   *  Assistant, and, for a commandable entity, subscribe its command topic and remember what a
+   *  message there does. `uid` is the unique_id and names both topics, so the ids older builds
+   *  published stay stable.
+   *  An entity that takes commands starts something at its place. So beside the add-on's own
+   *  availability it has the place's (placeTopic), and reads unavailable while nothing can be
+   *  started there (reachable). An event only reports: it has the add-on's alone. */
   private publishEntity(
-    component: "button" | "event" | "notify" | "switch",
+    component: Component,
     uid: string,
+    placeId: string,
     cfg: Record<string, unknown>,
     handler?: CommandHandler,
   ): void {
-    const full: Record<string, unknown> = {
-      ...cfg,
-      unique_id: uid,
-      availability_topic: this.availTopic,
-    };
+    const full: Record<string, unknown> = { ...cfg, device: this.deviceFor(placeId), unique_id: uid };
     if (handler) {
       const cmd = `urmet/callme/${uid}/set`;
       full.command_topic = cmd;
+      full.availability = [{ topic: this.availTopic }, { topic: this.placeTopic(placeId) }];
+      full.availability_mode = "all";
       this.handlers.set(cmd, handler);
       this.client.subscribe(cmd);
-    }
+      if (!this.shown.has(placeId)) this.shown.set(placeId, undefined);
+      this.reportPlace(placeId);
+    } else full.availability_topic = this.availTopic;
     this.client.publish(`${this.prefix}/${component}/${uid}/config`, JSON.stringify(full), {
       retain: true,
     });
+  }
+
+  /** Where a place's own availability is said: "online" while something can be started there. */
+  private placeTopic(placeId: string): string {
+    return `urmet/callme/place/${sanitize(placeId)}/availability`;
+  }
+
+  /** Can something be started at the place now: a door opened, a camera or an announcement called
+   *  for? Not at one that only receives calls (Place.receivesOnly), as the app offers nothing
+   *  there. Unless it rings: the ring a 2Voice place makes is held by its helper, and a press, the
+   *  camera or an announcement then gets that call (TwoVoiceStation.ringing), as on the app's
+   *  screen for a call that comes in. Nor at one the cloud no longer lists (a reconnect dropped it,
+   *  callme.ts): the session refuses every command for it, and its entities stay, unavailable,
+   *  until a restart or a reconnect that lists it again. */
+  private reachable(placeId: string): boolean {
+    const place = this.callme.places.find((p) => p.id === placeId);
+    if (!place) return false;
+    return !place.receivesOnly || !!this.twoVoice?.ringing(placeId);
+  }
+
+  /** Say of every place with commandable entities whether something can be started there
+   *  (reachable). For whoever knows that it may have changed: the session after a reconnect (the
+   *  cloud is asked again then), the 2Voice service when a ring starts or ends. `again`: also what
+   *  has not changed, for a broker that may have lost what it held. */
+  reportPlaces(again = false): void {
+    for (const placeId of this.shown.keys()) this.reportPlace(placeId, again);
+  }
+
+  private reportPlace(placeId: string, again = false): void {
+    if (this.stopped) return; // its entities read unavailable from the stop on (stop)
+    const on = this.reachable(placeId);
+    const was = this.shown.get(placeId);
+    if (was === on && !again) return;
+    if (was !== on && (was !== undefined || !on)) {
+      const place = this.callme.places.find((p) => p.id === placeId);
+      const why = place ? "the place only receives calls" : "the cloud no longer lists the place";
+      log.info(
+        on
+          ? `${place?.name ?? placeId}: its door, camera, announcement and activation entities are available`
+          : `${place?.name ?? placeId}: its door, camera, announcement and activation entities are unavailable (${why})`,
+      );
+    }
+    this.shown.set(placeId, on);
+    this.client.publish(this.placeTopic(placeId), on ? "online" : "offline", { retain: true });
   }
 
   /** Run a press/command handler, logging the outcome in the entity's terms; never throws. */
@@ -228,10 +453,6 @@ export class MqttBridge {
    *  open pulse) models it honestly - no fabricated locked/unlocked state. */
   private publishDoors(doors: Door[]) {
     for (const d of doors) {
-      // A 2Voice entrance joins its place's existing device under that device's own name and model.
-      const tv = this.isTwoVoice(d.placeId);
-      const model = tv ? MODEL_TWOVOICE : MODEL_IPERCOM;
-      const deviceName = tv ? (this.callme.places.find((p) => p.id === d.placeId)?.name ?? d.name) : d.name;
       const relays: Array<"door" | "gate"> = [];
       if (d.hasDoor) relays.push("door");
       if (d.hasGate) relays.push("gate");
@@ -241,11 +462,11 @@ export class MqttBridge {
         this.publishEntity(
           "button",
           sanitize(`urmet_${d.placeId}_${d.doorId}_${type}`),
+          d.placeId,
           {
             name,
             payload_press: "OPEN",
             icon: type === "gate" ? "mdi:door-sliding" : "mdi:door",
-            device: this.deviceFor(d.placeId, deviceName, model),
           },
           (payload) => {
             log.info(`press ${payload} for ${name}`);
@@ -258,6 +479,60 @@ export class MqttBridge {
         );
       }
     }
+  }
+
+  /** The entrances of a place that answered only after the start (startup.ts lateEntrances): their
+   *  buttons and doorbells, published as the start publishes them, so with the ids they would have
+   *  had then, and nothing removed. A ring at the place finds its doorbell from then on. A list that
+   *  comes once the bridge has been stopped (a shutdown, a refused login) publishes nothing. */
+  publishEntrances(doors: Door[]) {
+    if (this.stopped || !this.client) return;
+    const [relays, doorbells] = [this.counts.relays, this.doorbells.length];
+    this.clearStaleDoors(doors);
+    this.publishDoors(doors);
+    this.publishDoorbells(doors);
+    log.info(
+      `published ${this.counts.relays - relays} IPERCOM button entities and ` +
+        `${this.doorbells.length - doorbells} doorbell(s) of entrances read after the start`,
+    );
+  }
+
+  /** One `button` per activation a place lists (the app's activations: a staircase light, a second
+   *  lock...), on the place's device. Published after everything else: index.ts reads the lists
+   *  last, so that no place that is slow to answer holds up the rest, and a list that comes once the
+   *  bridge has been stopped (a shutdown, a refused login) publishes nothing. A press is one request
+   *  to the place (CallMe.activate), sent once. As on the app's screens, a press that comes while
+   *  the one before is still waiting for its answer is let go: what an activation switches is
+   *  switched once per press that got an answer. */
+  publishActivations(activations: Activation[]) {
+    if (this.stopped || !this.client) return;
+    for (const a of activations) {
+      const name = activationName(a);
+      let pending = false;
+      this.publishEntity(
+        "button",
+        // The doors' form (urmet_<place>_<door>_<kind>), with the place's number for the activation,
+        // never its name: one renamed at the installation keeps its entity.
+        sanitize(`urmet_${a.placeId}_${a.id}_activation`),
+        a.placeId,
+        {
+          name,
+          payload_press: "ACTIVATE",
+          icon: "mdi:lightbulb",
+        },
+        async (payload) => {
+          if (pending) return void log.info(`press ${payload} for ${name}: let go, the press before is still waiting for its answer`);
+          pending = true;
+          log.info(`press ${payload} for ${name}`);
+          try {
+            await this.run(`activate ${name} (activation_id=${a.id})`, () => this.callme.activate(a.id, a.placeId), "OK");
+          } finally {
+            pending = false;
+          }
+        },
+      );
+    }
+    if (activations.length) log.info(`published ${activations.length} activation button(s)`);
   }
 
   /** Per 2Voice place: a door and a gate `button` (press -> the station helper sends the tone on its
@@ -274,11 +549,11 @@ export class MqttBridge {
       this.publishEntity(
         "button",
         sanitize(`urmet_${d.placeId}_2voice_${d.kind}`),
+        d.placeId,
         {
           name,
           payload_press: "OPEN",
           icon: d.kind === "gate" ? "mdi:door-sliding" : "mdi:door",
-          device: this.deviceFor(d.placeId, d.name, MODEL_TWOVOICE),
         },
         (payload) => {
           log.info(`press ${payload} for ${name} (2Voice)`);
@@ -293,11 +568,11 @@ export class MqttBridge {
       this.publishEntity(
         "button",
         sanitize(`urmet_${placeId}_2voice_prewarm`),
+        placeId,
         {
           name: `${name} ready`,
           payload_press: "WARM",
           icon: "mdi:phone-outgoing",
-          device: this.deviceFor(placeId, name, MODEL_TWOVOICE),
         },
         (payload) => {
           log.info(`pre-warm ${payload} for ${name} (2Voice)`);
@@ -311,10 +586,10 @@ export class MqttBridge {
         this.publishEntity(
           "notify",
           sanitize(`urmet_${placeId}_2voice_announce`),
+          placeId,
           {
             name: `${name} announce`,
             icon: "mdi:bullhorn",
-            device: this.deviceFor(placeId, name, MODEL_TWOVOICE),
           },
           (payload) => void announcer.announce(tv.talkTarget(placeId), payload),
         );
@@ -325,15 +600,15 @@ export class MqttBridge {
    *  service is up: the clip plays on that camera's call (VideoService.startTalk). */
   publishIpercomAnnounce(cams: IpercomAnnounceCam[]) {
     const announcer = this.announcer;
-    if (!announcer) return;
+    if (!announcer || this.isOff("cameraAnnounce")) return;
     for (const c of cams)
       this.publishEntity(
         "notify",
         sanitize(`urmet_${c.placeId}_${c.topologicalCode}_announce`),
+        c.placeId,
         {
           name: `${c.name} announce`,
           icon: "mdi:bullhorn",
-          device: this.deviceFor(c.placeId, c.placeName),
         },
         (payload) => void announcer.announce(c.target, payload),
       );
@@ -347,6 +622,7 @@ export class MqttBridge {
    *  retained on the entity's state topic, so Home Assistant shows it right after its own restart. */
   publishMicrophones(mics: MicrophoneSwitch[]) {
     this.micStates = [];
+    if (this.isOff("microphone")) return;
     for (const m of mics) {
       const name = `${m.name} microphone`;
       const stateTopic = `urmet/callme/${m.uid}/state`;
@@ -355,13 +631,13 @@ export class MqttBridge {
       this.publishEntity(
         "switch",
         m.uid,
+        m.placeId,
         {
           name,
           icon: "mdi:microphone",
           state_topic: stateTopic,
           payload_on: "ON",
           payload_off: "OFF",
-          device: this.deviceFor(m.placeId, m.deviceName, m.model),
         },
         (payload) => {
           const p = payload.trim().toUpperCase();
@@ -383,21 +659,59 @@ export class MqttBridge {
     for (const publish of this.micStates) publish();
   }
 
+  /** Take out of Home Assistant the entities the options rule out. One that an earlier run
+   *  published would otherwise stay there (its discovery config is retained), available and
+   *  pressable, with nothing behind it. Which ones there are is for the broker to say, not for us to
+   *  work out: with video off the cameras are not even listed. So this subscribes to the discovery
+   *  configs of the components concerned, the broker answers with the retained ones, and
+   *  removeLeftover deletes those that are ours and of such a kind. Only the options count here: a
+   *  feature that is on and failed to start has its entities left alone, they are back at the next
+   *  start. */
+  private removeRuledOut() {
+    const components = new Set([...this.ruledOut].map((n) => OPTIONAL_KINDS[n].component));
+    for (const component of components) this.client.subscribe(`${this.prefix}/${component}/+/config`);
+  }
+
+  /** A retained message, which is what the broker sends on subscribing: if it is the discovery
+   *  config of an entity of one of this account's places, of a kind the options rule out
+   *  (removeRuledOut), delete it and whatever else it keeps there, and say so (true). Only what this
+   *  add-on would itself have published is touched; and since a kind that is off is published by
+   *  nobody (isOff), never an entity of this run. A message that is not retained is someone
+   *  publishing now, and never comes here. */
+  private removeLeftover(topic: string, payload: string): boolean {
+    const head = `${this.prefix}/`;
+    if (!payload || !topic.startsWith(head)) return false;
+    const [component, uid, last, ...more] = topic.slice(head.length).split("/");
+    if (last !== "config" || more.length) return false;
+    const name = [...this.ruledOut].find((n) => {
+      const k: OptionalKind = OPTIONAL_KINDS[n];
+      return k.component === component && k.is(uid);
+    });
+    if (!name) return false;
+    if (!this.callme.places.some((p) => uid.startsWith(sanitize(`urmet_${p.id}_`)))) return false;
+    const kind: OptionalKind = OPTIONAL_KINDS[name];
+    this.client.publish(topic, "", { retain: true });
+    for (const t of kind.retained?.(uid) ?? []) this.client.publish(t, "", { retain: true });
+    log.info(`removed the ${component} ${uid} from Home Assistant: ${kind.why}`);
+    return true;
+  }
+
   /** One "hang up" `button` per place with a camera, published once the video service is up (it
    *  starts after the bridge, and only with `video: true`). A press ends the place's live camera
    *  call at once instead of waiting for the idle window; `handler` resolves whether a call
    *  was up. */
   publishHangup(places: HangupPlace[], handler: (placeId: string) => Promise<boolean>) {
+    if (this.isOff("cameraButton")) return;
     for (const p of places) {
       const name = `${p.name} hang up`;
       this.publishEntity(
         "button",
         sanitize(`urmet_${p.placeId}_hangup`),
+        p.placeId,
         {
           name,
           payload_press: "HANGUP",
           icon: "mdi:phone-hangup",
-          device: this.deviceFor(p.placeId, p.name, p.model),
         },
         async (payload) => {
           log.info(`press ${payload} for ${name}`);
@@ -415,19 +729,20 @@ export class MqttBridge {
 
   /** One "next camera" `button` per 2Voice place with video (issue #20). A station with several
    *  entrance panels shows one at a time on the camera call; a press moves that call to the next
-   *  panel (TwoVoiceVideoService.nextCamera), and the door/gate buttons then open the panel being
+   *  panel (TwoVoiceStation.nextCamera), and the door/gate buttons then open the panel being
    *  shown. `handler` resolves whether the switch went through. */
   publishNextCamera(places: HangupPlace[], handler: (placeId: string) => Promise<boolean>) {
+    if (this.isOff("cameraButton")) return;
     for (const p of places) {
       const name = `${p.name} next camera`;
       this.publishEntity(
         "button",
         sanitize(`urmet_${p.placeId}_next_camera`),
+        p.placeId,
         {
           name,
           payload_press: "NEXT",
           icon: "mdi:camera-switch",
-          device: this.deviceFor(p.placeId, p.name, p.model),
         },
         async (payload) => {
           log.info(`press ${payload} for ${name}`);
@@ -445,21 +760,17 @@ export class MqttBridge {
     log.info(`published ${places.length} next-camera button(s)`);
   }
 
-  private publishDoorbell(
-    uid: string,
-    placeId: string,
-    placeName: string,
-    topology: string,
-    model?: string,
-  ) {
-    const name = `${placeName} doorbell`;
+  /** `what` is what rings: an Ipercom entrance, or a 2Voice place (whose rings all come from its
+   *  station). */
+  private publishDoorbell(uid: string, placeId: string, what: string, topology: string) {
+    if (this.isOff("doorbell")) return;
+    const name = `${what} doorbell`;
     this.doorbells.push({ uid, placeId, topologyCanon: canonTopo(topology), name });
-    this.publishEntity("event", uid, {
+    this.publishEntity("event", uid, placeId, {
       name,
       state_topic: `urmet/callme/${uid}/event`,
       event_types: ["ring"],
       device_class: "doorbell",
-      device: this.deviceFor(placeId, placeName, model),
     });
   }
 
@@ -486,7 +797,6 @@ export class MqttBridge {
         p.placeId,
         p.name,
         p.station,
-        MODEL_TWOVOICE,
       );
   }
 
@@ -532,6 +842,7 @@ export class MqttBridge {
    *  before the process exits, because a clean DISCONNECT discards the broker-side will -- exiting
    *  early used to leave every entity "available" after a stop until the next start. */
   async stop(): Promise<void> {
+    this.stopped = true;
     if (!this.client) return;
     try {
       await this.client.publishAsync(this.availTopic, "offline", {

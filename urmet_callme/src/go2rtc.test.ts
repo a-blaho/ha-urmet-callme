@@ -10,9 +10,14 @@ test("go2rtcConfig keeps the LAN hardening keys", () => {
   assert.match(cfg, /^app: \{ modules: \[.*"exec".*\] \}$/m);
   for (const bad of ["echo", "ffmpeg", "hass", "onvif", "homekit", "srtp"])
     assert.ok(!cfg.includes(`"${bad}"`), `module ${bad} must not be loaded`);
-  // API allowlist: the card + stream pages only
-  assert.match(cfg, /^api: \{ listen: ":1984", allow_paths: \[.*"\/api\/ws".*\] \}$/m);
-  for (const bad of ["/api/config", "/api/log", "/api/restart", "/api/exit"])
+  // API: on the add-on's own socket and no port (the API port is the filter's, go2rtcGate.ts), and
+  // the card + stream pages' paths only
+  assert.match(cfg, /^api: \{ listen: "", unix_listen: "\/tmp\/go2rtc-api\.sock", allow_paths: \[.*"\/api\/ws".*\] \}$/m);
+  assert.ok(!cfg.includes(":1984"), "go2rtc serves no API port of its own");
+  // RTSP: for the helpers on this machine, nobody on the LAN publishes into a stream
+  assert.match(cfg, /^rtsp: \{ listen: "127\.0\.0\.1:8554" \}$/m);
+  // (/api/webrtc: an offer that only sends made its sender a source of the stream it named)
+  for (const bad of ["/api/config", "/api/log", "/api/restart", "/api/exit", "/api/webrtc"])
     assert.ok(!cfg.includes(bad), `${bad} must not be registered`);
   // exec may run only the stream script
   assert.match(cfg, new RegExp(`^exec: \\{ allow_paths: \\["${STREAM_SCRIPT}"\\] \\}$`, "m"));
@@ -30,7 +35,7 @@ test("go2rtcConfig emits one on-demand stream per camera with the call port", ()
     /^  urmet_cam_1: "exec:\/app\/stream\.sh 1 \{output\} 45123#starttimeout=60"$/m,
   );
   assert.ok(!cfg.includes("urmet_cam_2"));
-  assert.match(cfg, /^rtsp: \{ listen: ":8554" \}$/m);
+  assert.match(cfg, /^rtsp: \{ listen: "127\.0\.0\.1:8554" \}$/m);
   assert.ok(cfg.endsWith("\n"));
 });
 

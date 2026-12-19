@@ -4,9 +4,9 @@ import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { PlaceData } from "./cloud.js";
 import { Place } from "./place.js";
+import type { HelperProcs } from "./cameraPipeline.js";
+import type { HelperChild } from "./proc.js";
 import {
-  HelperChild,
-  HelperProcs,
   HelperTiming,
   micFifoOf,
   talkFifoOf,
@@ -21,6 +21,7 @@ class FakeChild extends EventEmitter implements HelperChild {
   stdout = new PassThrough();
   exitCode: number | null = null;
   signalCode: NodeJS.Signals | null = null;
+  pid: number | undefined = 4242; // started (failToStart: never was)
   kills: NodeJS.Signals[] = [];
   cmds = ""; // everything written to stdin so far
 
@@ -46,6 +47,11 @@ class FakeChild extends EventEmitter implements HelperChild {
   die(signal: NodeJS.Signals) {
     this.signalCode = signal;
     this.emit("exit", null);
+  }
+  /** The process could not be started: Node says so with an "error" and never an "exit". */
+  failToStart(message: string) {
+    this.pid = undefined;
+    this.emit("error", new Error(message));
   }
   /** One stdout line from the helper. */
   say(line: string) {
@@ -172,9 +178,10 @@ test("two-way audio: the microphone switch is the view's: off when it starts, of
   const p = place();
   const { svc, procs } = service(p, {}, { video: true, twoWayAudio: true });
   svc.start();
+  assert.equal(svc.startVideo(), true);
   const c = procs.spawns[0];
   const wentOff: string[] = [];
-  svc.onMicrophoneOff = (placeId) => wentOff.push(placeId);
+  svc.onMicrophoneOff = (camera) => wentOff.push(camera.placeId);
   assert.equal(svc.microphoneOn(p.id), false, "off until someone switches it on");
 
   // With nobody watching there is no call for it to belong to: it does not take.
@@ -201,23 +208,27 @@ test("two-way audio: the microphone switch is the view's: off when it starts, of
   assert.equal(c.cmds, "M\nQ\nM\n");
   assert.deepEqual(wentOff, [], "commands are answered, not reported");
 
-  // The view ends with the switch on: it is off again, and whoever shows it is told.
+  // The view ends with the switch on: it is off again, whoever shows it is told, and the helper
+  // holds the voice back ('Q'): the call can outlive the picture, and a voice still on its way must
+  // not reach the entrance under a switch that reads off.
   c.say("CAMERA end");
   await flush();
   assert.equal(svc.microphoneOn(p.id), false);
   assert.deepEqual(wentOff, [p.id]);
+  assert.equal(c.cmds, "M\nQ\nM\nQ\n");
   // The next view starts silent, whatever the last one ended with.
   c.say("CAMERA ok");
   await flush();
   assert.equal(svc.microphoneOn(p.id), false);
   assert.equal(svc.microphone(p.id), "its microphone switch is off");
-  assert.equal(c.cmds, "M\nQ\nM\n");
+  assert.equal(c.cmds, "M\nQ\nM\nQ\n");
 
   // A picture that fails, and a helper that dies, end the view the same way.
   svc.setMicrophone(p.id, true);
   c.say("CAMERA fail no answer");
   await flush();
   assert.equal(svc.microphoneOn(p.id), false);
+  assert.equal(c.cmds, "M\nQ\nM\nQ\nM\nQ\n", "the helper holds it back after a picture that failed too");
   c.say("CAMERA ok");
   await flush();
   svc.setMicrophone(p.id, true);
@@ -313,6 +324,21 @@ test("a dead helper is respawned after the respawn delay when nothing else did",
   assert.equal(procs.spawns.length, 2);
 });
 
+test("a helper that could not be started is started again after the respawn delay, like one that exited", async () => {
+  const p = place();
+  const { svc, procs } = service(p, { respawnMs: 10 });
+  svc.start();
+  procs.spawns[0].failToStart("spawn station EAGAIN");
+  await flush();
+  assert.equal(procs.spawns.length, 1);
+  await sleep(30);
+  assert.equal(procs.spawns.length, 2, "started again");
+  procs.spawns[1].emit("error", new Error("kill EPERM")); // an error of one that runs is no end
+  await sleep(30);
+  assert.equal(procs.spawns.length, 2);
+  assert.deepEqual(procs.spawns[1].kills, []);
+});
+
 test("replies from a retired helper never answer the replacement's commands", async () => {
   const p = place();
   const { svc, procs } = service(p);
@@ -388,6 +414,64 @@ test("CAMERA lines drive the camera flag; next camera goes to the helper with or
   assert.equal(svc.hasCall(p.id), false);
 });
 
+test("the camera, as the pipeline gets it: one per place with a station, and a viewer is told what became of the request", async () => {
+  const p = place();
+  // The helper that exits below is to be still away when the viewer comes: with the usual 10 ms it
+  // was sometimes back already on a busy machine, and the request went to it.
+  const { svc, procs } = service(p, { respawnMs: 1000 }, { video: true });
+  svc.start();
+  assert.deepEqual(svc.cameras(), [], "none before startVideo()");
+  assert.equal(svc.startVideo(), true);
+  const [camera] = svc.cameras();
+  // "2voice" is in the id of the place's microphone switch: it stays.
+  assert.deepEqual([camera.placeId, camera.key, camera.name, camera.micFifo], [p.id, "2voice", p.name, undefined]);
+  assert.deepEqual(svc.placesServed(), [p.id]);
+  const c = procs.spawns[0];
+  const out = "rtsp://127.0.0.1:8554/urmet_cam_0";
+
+  // The helper takes the request: the picture follows on its call. A second viewer who asks
+  // meanwhile joins the request instead of repeating it.
+  const first = camera.view(out);
+  const second = camera.view(out);
+  await flush();
+  assert.equal(c.cmds, `V ${out}\n`);
+  c.say("CAMERA ok");
+  assert.deepEqual(await first, { ok: true });
+  assert.deepEqual(await second, { ok: true });
+
+  // The helper has no picture to give: its words go to the viewer's screen.
+  const refused = camera.view(out);
+  await flush();
+  c.say("CAMERA fail the station call could not be placed");
+  assert.deepEqual(await refused, { ok: false, why: "the station call could not be placed" });
+
+  // The helper says nothing (cameraReplyMs): the viewer is not left waiting for it.
+  assert.deepEqual(await camera.view(out), { ok: false, why: "no reply from the station helper" });
+  assert.equal(c.cmds, `V ${out}\n`.repeat(3));
+
+  // The helper is away (it exited and is not back yet): refused at once, in fixed words.
+  c.exit(1);
+  await flush();
+  assert.deepEqual(await camera.view(out), {
+    ok: false,
+    why: "the station helper is not ready (it may still be registering)",
+  });
+  await svc.stop();
+});
+
+test("with two-way audio a camera names its place's microphone FIFO; a place without a station has no camera", () => {
+  const p = place();
+  const on = service(p, {}, { video: true, twoWayAudio: true });
+  on.svc.start();
+  assert.equal(on.svc.startVideo(), true);
+  assert.equal(on.svc.cameras()[0].micFifo, micFifoOf(p.id));
+
+  const none = service(place({ out_credentials_username: undefined }), {}, { video: true });
+  none.svc.start();
+  assert.equal(none.svc.startVideo(), false);
+  assert.deepEqual(none.svc.cameras(), []);
+});
+
 test("RING lines track the held doorbell ring; a tone's failure is reported", async () => {
   const p = place();
   const { svc, procs } = service(p);
@@ -405,19 +489,123 @@ test("RING lines track the held doorbell ring; a tone's failure is reported", as
   c.say("[station] sent DTMF '1' (status -1)");
   c.say("RESULT 1 fail");
   await assert.rejects(opened, /tone not delivered/);
+
+  // a failure that says why is reported in the helper's words
+  const again = svc.open(p.id, "door");
+  await flush();
+  c.say("RESULT 1 fail (the station ended the call)");
+  await assert.rejects(again, /^Error: open failed \(the station ended the call\)$/);
 });
 
-test("a tone with no reply in time rejects and frees its queue slot", async () => {
+test("a place that only receives calls: its helper is told so, and replaced when the cloud says otherwise", async () => {
+  const ordinary = service(place());
+  ordinary.svc.start();
+  assert.equal(ordinary.procs.spawns[0].env.STATION_RECEIVES_ONLY, undefined, "a place that can be called: nothing is said");
+
+  const p = place({ flags: 1 }); // the cloud's flag for a place without its main power supply
+  assert.equal(p.receivesOnly, true);
+  const { svc, procs } = service(p);
+  svc.start();
+  assert.equal(procs.spawns[0].env.STATION_RECEIVES_ONLY, "1");
+
+  // A reconnect read the places again and nothing changed: the helper stays.
+  svc.placesRefreshed();
+  await flush();
+  assert.deepEqual([procs.spawns.length, procs.spawns[0].kills], [1, []]);
+
+  // At a later one the cloud no longer lists it so: the helper is replaced by one that may call.
+  p.update({ channel_number: "1", channel_id: "chan1", credentials: "pw1", out_credentials_username: STATION, uid_type: "1083/58A", device_name: "Door" });
+  assert.equal(p.receivesOnly, false);
+  svc.placesRefreshed();
+  await flush();
+  assert.deepEqual(procs.spawns[0].kills, ["SIGTERM"]);
+  procs.spawns[0].exit(0);
+  await flush();
+  assert.equal(procs.spawns.length, 2);
+  assert.equal(procs.spawns[1].env.STATION_RECEIVES_ONLY, undefined);
+
+  // ...and the other way round.
+  p.receivesOnly = true;
+  svc.placesRefreshed();
+  await flush();
+  procs.spawns[1].exit(0);
+  await flush();
+  assert.equal(procs.spawns[2].env.STATION_RECEIVES_ONLY, "1");
+});
+
+test("onRinging: whoever shows what can be done at a place is told when its ring starts and when it ends", async () => {
   const p = place();
-  const { svc, procs } = service(p, { openTimeoutMs: 20 });
+  const { svc, procs } = service(p);
+  svc.start();
+  const told: string[] = [];
+  svc.onRinging = (placeId) => void told.push(`${placeId} ${svc.ringing(placeId) ? "rings" : "quiet"}`);
+  const c = procs.spawns[0];
+  c.say("RING held");
+  await flush();
+  c.say("RING gone");
+  c.say("RING gone"); // (said once by the helper; twice would be nothing new)
+  await flush();
+  assert.deepEqual(told, [`${p.id} rings`, `${p.id} quiet`]);
+
+  // The helper that holds a ring goes away: the ring it held is nobody's any more.
+  c.say("RING held");
+  await flush();
+  c.exit(1);
+  await flush();
+  assert.deepEqual(told.slice(2), [`${p.id} rings`, `${p.id} quiet`]);
+  assert.equal(svc.ringing(p.id), false);
+
+  // One that cannot be told (the broker is away) does not stop the helper's lines from being read.
+  await sleep(30); // the respawn
+  const next = procs.spawns[1];
+  svc.onRinging = () => {
+    throw new Error("not connected");
+  };
+  next.say("RING held");
+  next.say("CAMERA ok");
+  await flush();
+  assert.equal(svc.ringing(p.id), true);
+  const stopped = svc.stop();
+  await flush();
+  next.exit(0);
+  await stopped;
+});
+
+test("a tone with no reply in time rejects, and keeps its place until the helper answers it", async () => {
+  const p = place();
+  const { svc, procs } = service(p, { openTimeoutMs: 150 });
   svc.start();
   const c = procs.spawns[0];
   await assert.rejects(svc.open(p.id, "door"), /no reply/);
-  // The next press gets its own reply, not the late one meant for the first.
-  const second = svc.open(p.id, "gate");
+  // The helper answers every press in its turn: the first one's answer, when it comes, is that
+  // press's, and the next press gets its own.
+  let settled = false;
+  const second = svc.open(p.id, "gate").finally(() => (settled = true));
+  await flush();
+  c.say("RESULT 1 ok");
+  await flush();
+  assert.equal(settled, false, "the late answer is not taken for the next press");
+  c.say("RESULT 2 fail (the station call could not be placed)");
+  await assert.rejects(second, /open failed \(the station call could not be placed\)/);
+});
+
+test("no more presses and switches go to the helper than it keeps waiting: the one too many is refused here", async () => {
+  const p = place();
+  const { svc, procs } = service(p, { openTimeoutMs: 5000, switchTimeoutMs: 5000 });
+  svc.start();
+  const c = procs.spawns[0];
+  const waiting = Array.from({ length: 32 }, () => svc.open(p.id, "door"));
+  await assert.rejects(svc.open(p.id, "gate"), /too many presses and switches are waiting already/);
+  assert.equal(await svc.nextCamera(p.id), false, "a switch too");
+  await flush();
+  assert.equal(c.cmds, "1\n".repeat(32), "the one too many never reaches the helper");
+  for (let i = 0; i < 32; i++) c.say("RESULT 1 ok");
+  await Promise.all(waiting);
+  const more = svc.open(p.id, "gate");
   await flush();
   c.say("RESULT 2 ok");
-  await second;
+  await more;
+  await svc.stop();
 });
 
 test("stop() terminates every helper and resolves once they have exited", async () => {
@@ -431,4 +619,58 @@ test("stop() terminates every helper and resolves once they have exited", async 
   c.exit(0);
   await stopped;
   assert.equal(svc.hasCall(p.id), false);
+});
+
+// ---- a start that throws ---------------------------------------------------------------------------
+
+/** Node's error for a NUL in an argument: its message holds the argument, here the password. */
+const nulInArgument = (args: string[]) =>
+  Object.assign(new TypeError(`The argument 'args[1]' must be a string without null bytes. Received '${args[1]}'`), {
+    code: "ERR_INVALID_ARG_VALUE",
+  });
+
+test("a helper whose start throws is a failed start in the log, never a throw; values that cannot pass wait for the next station", async (t) => {
+  // Node throws at the start for an argument it cannot hand on (a NUL, or one too long): the throw
+  // ended the add-on, and at every start for a station that is kept.
+  const warned = t.mock.method(console, "warn", () => {});
+  const p = place();
+  const { svc, procs } = service(p);
+  const real = procs.spawn.bind(procs);
+  let refuse = true;
+  procs.spawn = (command, args, env) => {
+    if (refuse) throw nulInArgument(args);
+    return real(command, args, env);
+  };
+  assert.doesNotThrow(() => svc.start());
+  await sleep(60); // several respawn delays
+  assert.equal(procs.spawns.length, 0, "no try at every respawn delay");
+  assert.throws(() => svc.open(p.id), /not ready/); // what asks for the helper is told
+  const lines = warned.mock.calls.map((c) => String(c.arguments[0]));
+  assert.ok(lines.some((l) => l.includes(`2Voice helper [${p.id}] could not be started (ERR_INVALID_ARG_VALUE)`)), lines.join("\n"));
+  assert.ok(lines.every((l) => !l.includes("pw1") && !l.includes("null bytes")), "Node's message, with the password, is not shown");
+  // the next station is tried, and starts
+  refuse = false;
+  p.outgoingUser = OTHER_STATION;
+  svc.stationLearned(p.id);
+  await flush();
+  assert.equal(procs.spawns.length, 1);
+  assert.equal(procs.spawns[0].args[2], `sip:${OTHER_STATION}@${REALM}`);
+  await svc.stop();
+});
+
+test("a start that throws for another reason is tried again like a helper that went", async (t) => {
+  t.mock.method(console, "warn", () => {});
+  const p = place();
+  const { svc, procs } = service(p);
+  const real = procs.spawn.bind(procs);
+  let refusals = 1;
+  procs.spawn = (command, args, env) => {
+    if (refusals-- > 0) throw Object.assign(new Error("spawn ENOMEM"), { code: "ENOMEM" });
+    return real(command, args, env);
+  };
+  svc.start();
+  assert.equal(procs.spawns.length, 0);
+  await sleep(40);
+  assert.equal(procs.spawns.length, 1);
+  await svc.stop();
 });

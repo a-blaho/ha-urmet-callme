@@ -1,11 +1,11 @@
 /*
- * talkout.h - announcement ("talk-out") audio input, shared by opendoor.c and recv.c.
+ * talkout.h - announcement ("talk-out") audio input, shared by station.c and recv.c.
  *
  * The control plane (src/announce.ts) plays a clip into a per-place FIFO as raw s16le PCM at the
  * call's rate (8 kHz mono: G.711 is forced in both helpers). Whichever helper holds the call to the
  * station feeds it to the station from its capture filter, in place of the silence it would send:
  * a short read is zero-filled, so RTP keeps flowing at the same pace whether or not a clip is
- * playing (opendoor relies on that steady RTP for its fast DTMF cut-through).
+ * playing (station relies on that steady RTP for its fast DTMF cut-through).
  *
  * The FIFO is opened O_RDWR|O_NONBLOCK when the call's audio graph starts (we also hold a write end,
  * so a writer coming and going never reads as EOF) and closed when it stops. A writer still feeding

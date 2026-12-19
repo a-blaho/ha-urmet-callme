@@ -1,5 +1,263 @@
 # Changelog
 
+## 1.6.1
+
+A large maintenance release. The add-on behaves like the official app in more places, recovers by
+itself from failures that used to stop it, and keeps more of your installation out of its log and
+off your network. **Nobody who works on the add-on has a 2Voice station:** the 2Voice changes are
+tested against a stand-in for one only. If the door, the camera or "next camera" behaves differently
+from 1.6.0 on your station, please open an issue with a `debug` log.
+
+### Before you update
+
+- **RTSP answers the Home Assistant host only.** go2rtc's RTSP port (`8554`, `go2rtc_rtsp_port`) now
+  listens on the host itself: a recorder on another machine no longer reaches it, while
+  `rtsp://127.0.0.1:8554/urmet_cam_<n>` still works on the host. The API port (`1984`) passes on
+  only what the WebRTC card and go2rtc's stream pages use, for the add-on's own streams; watching
+  from your LAN works as before.
+- **Announcement URLs.** An address on the Home Assistant host (`localhost`, `127.0.0.1`), on Home
+  Assistant's internal network or a link-local one is refused, also behind a redirect: use the
+  host's address on your network, e.g. `http://192.168.1.10:8123/local/chime.mp3`. An `https://`
+  server needs a certificate a browser accepts (a self-signed one is refused). The file is fetched
+  whole before it plays (up to 32 MB within 20 s), so a stream that never ends, a radio station say,
+  no longer plays.
+- **A door or gate press is sent once, as in the app.** The add-on used to send the open request
+  again by itself, up to three times, which could open a door twice, or 15 s and more after the
+  press. Now a press that gets no reply within 15 s, or that the intercom refuses, fails
+  (`open … FAILED` in the log), and you press again. The one repeat the app makes stays: a request
+  that could not be delivered to an Ipercom gateway goes out again when a fresh lookup names
+  another gateway.
+- **Entities follow their options.** An entity whose option is off is removed from Home Assistant at
+  the next start, and published again (as a new entity, without a name or area you gave it) when
+  the option is back on: the doorbell events (`doorbell`), the "… hang up" and "… next camera"
+  buttons and the Ipercom cameras' "… announce" entities (`video`), the "… microphone" switches
+  (`two_way_audio`). They used to stay, looking usable and doing nothing. A feature that is on and
+  fails to start keeps its entities.
+- **A command the broker keeps is not a press.** A message published to a command topic with the
+  *retain* flag was taken for a press at every start and every reconnect to the broker: a door
+  opened with nobody there. Only a message sent at that moment is a command now; a kept one is
+  named in the log and left alone. Home Assistant's own buttons never set the flag.
+- **Posted a `debug` log before?** A line with `create_sip_account_no_mail_confirm` in it ends in the
+  camera account's password: take such a log down. This version's logs leave it out (see *Security
+  and privacy*).
+
+### New
+
+- **Activations.** Where the official app lists *Activations* (a staircase light, a second lock),
+  each is now a `button` on the place's device: on an Ipercom gateway with software 8.0 or later,
+  or a 2Voice 1760 station on firmware 1.2.0-10 or later (1760/16 family) or 4.3.0_98 or later
+  (1760/31 family), and not at an "uncontactable" place. A press is one request, sent once, like a
+  door press; a second press while the first waits for its answer is ignored. The lists are read
+  once, at the end of the start; the log's `gateway(…) resolved` line now gives the gateway's
+  software version, which decides this.
+- **Cameras for an account with both Ipercom and 2Voice places.** Such an account had cameras for
+  its Ipercom places only; the two families now share one camera service, as they share the app.
+  The 2Voice places' cameras come after the Ipercom ones, so the streams you use keep their numbers
+  (the log lists them at start), and each 2Voice place gets its "… hang up" and "… next camera"
+  buttons and, with `two_way_audio`, its microphone switch.
+- **Places the app shows as "uncontactable".** The cloud marks an intercom without a power supply of
+  its own (the app's "high rise block mode"), and the app places no call to it: it can ring you,
+  and that is all. The add-on now does the same. The doorbell works; the buttons, announcements,
+  microphone and the other entities that would start a call read *unavailable*, and the camera
+  says `the place only receives calls`. A 2Voice place can still be acted on while it rings, as on
+  the app's incoming-call screen. Such a place does not hold up the start. Each door, gate, camera
+  and announcement entity now has a second availability topic, its place's
+  (`urmet/callme/place/<place>/availability`). Not tried on such an installation.
+- **A camera that cannot be shown says why.** On Ipercom the add-on now reads the gateway's answer
+  to a camera request, as the app does: a refusal ends the attempt at once, with its reason; an
+  accepted request gives the panel 25 s to call; no answer within 15 s ends it too. The WebRTC card
+  shows the reason (`error … camera 0 is not available: the place refused the call: busy (result
+  4)`) instead of waiting a minute for nothing, and so does a 2Voice camera, or a ringing panel
+  whose ring has just ended or carries no picture. A request is sent once, as in the app (the
+  second one a few seconds later is gone); a card whose picture was running still reconnects on
+  its own. See DOCS, "When a camera cannot be shown".
+- **Announcements play in turn.** An announcement sent while another one still played or waited
+  replaced it, so of a quick second and third message only the first and the last were heard. They
+  now play one after another, each to its end, in the order they were sent: per 2Voice place, and
+  for all cameras of an Ipercom system (they share one call). One that fails lets the next one go;
+  up to five can wait. Each one's audio is fetched when its turn comes and before its call is asked
+  for, so one whose audio cannot be had no longer answers a ringing visitor or takes the camera from
+  whoever watches it.
+- **A login the cloud refuses is explained, and not sent again.** A wrong password used to end in
+  three logins and `sipdata HTTP 302`, again at every watchdog restart. The add-on now asks the
+  cloud why, as the app does, and tells a wrong email or password, an account never activated and
+  one being deleted apart, in the log and on the **Open Web UI** page; it then waits, running and
+  doing nothing, until it is restarted. A server error is never taken for a refusal. A running
+  add-on whose login the cloud starts to refuse (a password changed in the app) stops at its next
+  reconnect, its entities unavailable, instead of sending the old login every 25 s. The page also
+  says when the add-on has no email and password yet.
+
+### Recovers by itself
+
+- **A failed start is tried again.** No network yet after a power cut, a server error from the cloud
+  (`login HTTP 500`), an intercom that does not answer: each ended the add-on, which stayed
+  stopped. It now tries again after 5, 10, 20 and 40 seconds and then once a minute, for as long as
+  it takes, with a `cannot start yet (attempt …)` line each time and the latest reason on the
+  **Open Web UI** page. A request to the cloud is given up after 20 s, as in the app. An Ipercom
+  place that does not answer no longer fails the start when the account has a 2Voice place, or
+  another Ipercom place answered with no entrances in its list: the add-on starts.
+- **A place that did not answer at the start is asked again.** With several places, the add-on
+  starts with the ones that answer, and one that did not had no door buttons, doorbells or
+  activations until the add-on was restarted. It is now asked again after 30 seconds, then less and
+  less often, at most every ten minutes, until it answers, and they appear then. Its cameras still
+  come at the next start, so that the streams you use keep their numbers.
+- **Home Assistant's MQTT broker is waited for.** A broker that was not there at start (Mosquitto not
+  up yet, or its registration lost, as after the Supervisor's 2026.12.2 update) left the add-on
+  without MQTT until a restart. It now asks again (`no MQTT broker yet (attempt …)`, with the
+  Supervisor's answer). For `Service not enabled`, start the Mosquitto broker add-on, or restart
+  it. A broker that refuses the connection once is now asked again too, and a failure that lasts
+  is logged once, then every ten minutes.
+- **Reconnects.** A reconnect answered with an empty device list no longer replaces your places
+  (every press then failed with `unknown place`); a registration refresh that fails now rebuilds
+  the session at once instead of letting the registration run out; a connection to Urmet's server
+  that opens and is never answered is given up after 20 s instead of holding the add-on; an
+  Ipercom gateway address that has gone stale is looked up again for every kind of request, not
+  only for door presses.
+- **The media helpers.** A camera opened after the camera helper restarted reused a call that no
+  longer existed and stayed without a picture; a command sent to a 2Voice station helper just as it
+  ended could end the whole add-on. Both are fixed.
+- **A stop is a stop.** Stopped while it was not configured, still connecting or waiting after a
+  refused login, the add-on was recorded as failed (exit code 143). A stop is now handled from the
+  first moment, and a ring a 2Voice helper holds is hung up on the way out.
+
+### Security and privacy
+
+- **The media helpers check Urmet's certificate.** The add-on's own SIP client always did; the media
+  helper, which carries the cameras and on 2Voice the door call itself, accepted any certificate.
+  It now checks its chain and name against the system's authorities, as the app does. A server
+  that fails is not talked to (`SSL handshake failed : X509 - Certificate verification failed`).
+- **go2rtc's API is off the network.** Anyone on your LAN could replace or remove a camera's stream,
+  push one into it, or have go2rtc fetch an address of their choosing from the host. go2rtc's API
+  now answers the add-on alone, and the API port is the add-on's own filter (see *Before you
+  update*). On a camera's WebSocket only the messages the card and go2rtc's pages send go on:
+  go2rtc took an offer that named servers of the sender's choosing, and contacted them from the
+  host.
+- **The Web UI port answers Home Assistant only.** Its own port (`8098`) answered anyone on your LAN;
+  it now serves Home Assistant's proxy only, as Home Assistant asks of such pages. The cameras stay
+  watchable on your LAN through the API port, which the card needs.
+- **Announcement audio is fetched by the add-on.** ffmpeg fetched it, checking no certificate and
+  following any redirect, the host's own services included. The add-on now fetches it with the
+  checks above and hands it to ffmpeg, which fetches nothing.
+- **The log keeps your installation to itself.** It no longer has your login address (`<login>`),
+  any part of a password, a request's token, the SIP accounts' names (`<channel account>`,
+  `<OUT account>`, `<gateway account>`, `<instance account>`, `<camera account>`; a 2Voice
+  station's MAC however it is written), public addresses (`<public address>`, also when written as
+  IPv6) or your phones' push
+  tokens (`<push token>`), in the add-on's lines and the media helpers' alike. Addresses on your
+  own network stay. A media helper that cannot be started no longer prints its account and
+  password, and no longer ends the add-on. DOCS, "Before you post a log", says what a log still has.
+- **Secrets stay inside the add-on.** Home Assistant's token is no longer on ffmpeg's command line,
+  where every process on the machine can read it, and the programs the add-on starts get neither
+  the token, the Supervisor's socket nor a login in their environment.
+- **Messages cannot end the add-on.** Anyone can send the add-on's SIP accounts a message: one whose
+  text was `null`, or an introduction whose MAC was not text, ended the add-on. A malformed message
+  from Urmet's server (a negative or huge `Content-Length`, a head that never ends) could loop or
+  pile up memory, and SIP's short header names were not read. Each is now ignored or drops the
+  connection, which comes back within 25 s. At a 2Voice place the cloud does not list, an
+  introduction whose MAC had a NUL in it, or was 128 KiB long, ended the add-on at every start from
+  then on: the MAC is kept as the station, and the station's helper cannot be started with it. The
+  add-on now goes on without that helper, and starts it with the next station it learns.
+- **The Supervisor's own socket.** The add-on talks to the Supervisor on the socket it gives each
+  add-on since 2026.11.1, and uses the token only with an older Supervisor, which avoids the
+  Supervisor's warning (a Repairs entry for a locally installed add-on).
+- The image gets Node.js from NodeSource's repository, checked against NodeSource's signing key,
+  instead of running their setup script.
+
+### Doors, cameras and sound
+
+- **2Voice presses keep their order.** A press opens the entrance the station shows; a "next camera"
+  that waited together with a press used to go out first, so the press opened the next entrance.
+  They now go out in the order they were made, one tone at a time: two presses in the same moment
+  used to open only one, because the media library drops a tone that comes while it sends another.
+- **A station's refusal no longer passes for a press that worked.** The 2Voice helper writes what a
+  station says when it refuses a call into its log, among the lines the add-on reads its answers
+  from, and those words could be read as an answer: a press that had failed was reported done, and
+  the next press got the failure. Now only a whole line is an answer, the far end's words stay
+  inside the log line that names them (in both media helpers), and at `debug` the media library's
+  own lines no longer go among the answers.
+- **Two calls at the same time got each other's picture.** Every media helper took its call's sound
+  and picture on the same two ports, so two calls at once (at two 2Voice places, or a 2Voice press
+  while an Ipercom camera is open) could swap pictures or lose one. Every call now gets ports of its
+  own, picked at random, as in the app.
+- **No beeps or busy tones in a camera's sound.** The media library played its own phone sounds (a
+  busy tone, end-of-call beeps, a ring tone) into the camera's sound, and on 2Voice a viewer heard
+  them. They are off.
+- **Ipercom cameras.** A camera opened while the previous one's call ended could be cancelled by that
+  hang-up; a panel's call that came after its camera was given up could end up in the next camera's
+  stream; going back and forth between a ringing panel and a camera could show the wrong panel; an
+  announcement or the viewer's voice could go in part to a ringing panel nobody had answered. All
+  fixed: a ring that is only shown sends silence, and only the answered call takes the sound.
+- **Ipercom announcements** end with the call they were asked for: one whose call never came held the
+  cameras for over a minute, and its clip could play on the next call, at another panel. One whose
+  clip never comes is given up after 25 s, not 45 s.
+- **The microphone on 2Voice.** Switching it on during a ring answers the ring, as the app's answer
+  button does, but the helper hung up on the visitor the moment the call came up. That is fixed,
+  and the helper no longer places a call of its own for the microphone when the ring is gone. So
+  are three ways the viewer's voice could reach the station with the switch off: when the picture
+  stopped and the call stayed, when the switch was turned on as its call ended, and after a helper
+  restart.
+- **An announcement could end the add-on.** An audio address with a control character in it (a NUL)
+  ended the add-on. It is now refused, and nothing else in an announcement can end the add-on.
+
+### Both media helpers rebuilt around tests
+
+What each helper does with its calls is now a state machine with some 400 checks of its own, and
+every build runs the compiled helpers through whole calls against stand-ins for Urmet's server, a
+panel and a station. The everyday paths are as they were. What changed on purpose:
+
+- **2Voice:** a press, a "next camera" or an announcement that waits for a call which then fails is
+  failed with a reason (`open failed (the station ended the call)`), never kept for a later call;
+  a press that has waited 30 s for its turn (behind a row of "next camera" presses) is failed too
+  (`it waited too long for its turn`), rather than open the door late; more than 32 waiting are
+  refused. A camera without a picture after 12 s stops without cutting a
+  press, an announcement or your voice on the call. A "next camera" in the first 1.5 s of a call
+  waits for it to settle, and one pressed while the camera waits for its own call goes to that
+  call. One that must call the station again while the station rings fails (`the station is
+  ringing`) instead of hanging up the visitor, and while the call is placed again the viewer is not
+  taken for gone; your voice is then held back until you switch the microphone on again. Hanging up
+  waits for a tone still going out. The tone that opens the station's sound (`4`) counts only once
+  the call took it, and is tried again on that call if it did not; an announcement set not to open
+  the sound no longer keeps the camera's or the microphone's `4` back; and a camera opened while a
+  ring is held beside a call that is up shows that call.
+- **Ipercom:** the helper itself holds the microphone back at the start of every call; a ring or a
+  call given up as it arrives is no longer reported; a panel's name is passed on as one plain word;
+  and a doorbell ring nobody answers is kept for 60 s, as in the app, not 30 s, so its camera can
+  show it and answer it until then. A call whose sound and picture do not start within 20 s of its
+  answer is ended (`its media did not start`) instead of holding the camera.
+- **Both:** a burst of calls or messages can no longer make a helper lose the end of a call or a
+  ring, after which it declined every one that came later.
+
+### Configuration
+
+- **`mqtt_url`.** An address without `mqtt://` (`core-mosquitto`, `core-mosquitto:1883`) ended the
+  add-on or waited for ever; a password with `%` or `:` ended the add-on or was cut; a WebSocket
+  address could be checked as one host and handed over as another. The add-on now reads the
+  address once and hands the MQTT client its parts. An address it cannot use is named in the log,
+  and Home Assistant's broker is used instead. A blank pasted in front is ignored, and Home
+  Assistant's broker at an IPv6 address works.
+- **Options are checked.** Two go2rtc ports set to the same number, or one to `8098`, are named in
+  the log at start. Outside Home Assistant, a setting from the environment is checked like one from
+  the Configuration tab (a port that was not a number used to reach go2rtc as `NaN`).
+
+### Smaller changes
+
+- All entities of a place name its device after the place (`Urmet <place>`); an Ipercom door's
+  entities used to name it after the door. Entity ids do not change, and a name you gave the device
+  stays.
+- 2Voice accounts whose devices the cloud does not list: a ring no longer replaces the station the
+  add-on knows (the app learns no station from a ring). It names one only while none is known, and
+  only a caller whose account is a MAC; the add-on's own helper is no longer taken for a station.
+- SIP login challenges are answered with the algorithm the server asks for (MD5 or SHA-256).
+  Nothing changes with Urmet's server as it is today.
+- The add-on's own IPv6 address is written in brackets in SIP messages, as SIP has it.
+- No delivery receipts to the gateway, as in the app.
+- The lists of entrances and activations are read as the app reads them: an answer of another kind
+  fails the read, and the log says why in words. A refusal's reason is shown in fixed words and
+  the result's number, never in text out of the answer.
+- A place the cloud no longer lists after a reconnect reads *unavailable*, and its entities stay,
+  with your names for them, until it is listed again; its buttons used to look available.
+- Documentation: the doorbell section's example no longer swallows the two paragraphs after it.
+
 ## 1.6.0
 
 - **Two-way audio (experimental; tested on an Ipercom panel, 2Voice untested).** New option `two_way_audio` (off by default,

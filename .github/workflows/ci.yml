@@ -3,10 +3,15 @@ name: CI
 # Runs on every pull request and push to main (the release build in builder.yml only runs on a
 # v* tag, so without this a broken commit was first noticed when tagging a release).
 #   - control plane: install, type-check (tests included), unit tests, production build
-#   - helpers: compile recv.c / station.c against the same liblinphone the image uses (Ubuntu 24.04)
-#     and run the unit test of the live microphone reader (talkout.h; no liblinphone needed)
+#   - helpers: compile recv.c / station.c against the same liblinphone the image uses (Ubuntu 24.04),
+#     run the unit tests of the live microphone reader, the camera relay and the 2Voice call logic
+#     (no liblinphone needed), run both helpers against a stand-in server to see that they check
+#     its certificate, and run both through whole calls against a stand-in for everything they
+#     talk to
 #   - repo checks: add-on version == package.json version, a changelog entry exists for it,
 #     shellcheck on the shell scripts
+#   - image: build the Dockerfile for both architectures of a release (nothing is pushed), look for
+#     what the add-on starts, and start the add-on in it without a network
 on:
   pull_request:
   push:
@@ -47,6 +52,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential pkg-config liblinphone-dev libopus-dev
+          # to run the helpers (the certificate test, the calls): the grammar liblinphone cannot start
+          # without, and the video codec without which a camera call is answered without video
+          sudo apt-get install -y --no-install-recommends linphone-cli mediastreamer2-plugin-openh264 openssl ca-certificates
       - name: Compile recv and station (same flags as the Dockerfile)
         run: |
           cc -O2 -Wall video-recv/recv.c -llinphone -lbctoolbox -lbellesip -lmediastreamer -lortp -lopus -o /tmp/recv
@@ -61,6 +69,25 @@ jobs:
           /tmp/h264rtp_test
           cc -O2 -Wall -Wno-unused-function -Ivideo-recv video-recv/test/campub_test.c -lopus -lpthread -o /tmp/campub_test
           /tmp/campub_test
+      - name: Unit-test the 2Voice call logic (which call, which tone, when; no station needed)
+        run: |
+          cc -O2 -Wall -Wno-unused-function -Ivideo-recv video-recv/test/stationcore_test.c -o /tmp/stationcore_test
+          /tmp/stationcore_test
+      - name: Unit-test the Ipercom camera call logic (the call, the ring, an announcement, the viewer; no panel needed)
+        run: |
+          cc -O2 -Wall -Wno-unused-function -Ivideo-recv video-recv/test/recvcore_test.c -o /tmp/recvcore_test
+          /tmp/recvcore_test
+      - name: The helpers check the server's certificate (a stand-in server; good and bad certificates)
+        # Changes the runner's certificate bundle while it runs, and puts it back.
+        run: sudo THROWAWAY_SYSTEM=1 sh video-recv/test/tls_check.sh /tmp/recv /tmp/station
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Both helpers through whole calls (a stand-in for the server, the panel or station, and go2rtc)
+        # Every command and machine line of src/helperProtocol.ts, against the compiled helpers; for
+        # the 2Voice one also its calls and tones as the station gets them.
+        # Puts a certificate authority into the runner's bundle while it runs, and takes it out.
+        run: sudo THROWAWAY_SYSTEM=1 env "PATH=$PATH" sh video-recv/test/helpers_check.sh /tmp/recv /tmp/station
 
   repo-checks:
     name: Version, changelog, shellcheck
@@ -76,4 +103,53 @@ jobs:
           grep -qE "^## $cfg\$" urmet_callme/CHANGELOG.md \
             || { echo "::error::CHANGELOG.md has no '## $cfg' section"; exit 1; }
       - name: shellcheck
-        run: shellcheck -S warning urmet_callme/stream.sh urmet_callme/talk.sh urmet_callme/deploy-local.sh
+        run: shellcheck -S warning urmet_callme/stream.sh urmet_callme/talk.sh urmet_callme/deploy-local.sh urmet_callme/video-recv/test/tls_check.sh urmet_callme/video-recv/test/helpers_check.sh
+
+  image:
+    # The release images are built only by a v<version> tag (builder.yml), so a Dockerfile that no
+    # longer builds (a helper's new header that is not copied, a package that is gone) was first seen
+    # while releasing. A plain docker build on a runner of each architecture; nothing is pushed.
+    name: Build the image (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, os: ubuntu-24.04 }
+          - { arch: aarch64, os: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build urmet_callme/Dockerfile
+        run: docker build --pull -t urmet-callme:ci urmet_callme
+      # sh -e stops at a command that fails, but not at one inside a pipe, whose status is its last
+      # command's (dash has no pipefail): `ffmpeg -version | head -1` passed without an ffmpeg.
+      - name: The image holds what the add-on starts
+        run: |
+          docker run --rm urmet-callme:ci sh -ec '
+            node --version
+            go2rtc -version
+            ffmpeg -version > /tmp/ffmpeg.txt
+            head -1 /tmp/ffmpeg.txt
+            for helper in recv station; do
+              test -x /usr/local/bin/$helper
+              if ldd /usr/local/bin/$helper | grep "not found"; then exit 1; fi
+            done
+            test -x /app/stream.sh && test -x /app/talk.sh && test -f /app/dist/index.js
+            test -s /etc/ssl/certs/ca-certificates.crt
+            # what liblinphone cannot start without (linphone-cli brings it), and the H.264 codec,
+            # without which a camera call is answered with its video inactive
+            test -f /usr/share/belr/grammars/identity_grammar
+            ls /usr/lib/*/mediastreamer/plugins/libmsopenh264.so'
+      - name: The add-on starts in it and stops when told (no network, so no login leaves the runner)
+        run: |
+          id=$(docker run -d --network none -e CALLME_EMAIL=ci@example.org -e CALLME_PASSWORD=ci urmet-callme:ci)
+          sleep 8
+          docker stop -t 15 "$id" > /dev/null
+          docker logs "$id" 2>&1 | tee /tmp/start.log
+          grep -q "\[main\] starting:" /tmp/start.log
+          grep -q "cannot start yet" /tmp/start.log
+          grep -q "\[main\] shutdown" /tmp/start.log
+          code=$(docker inspect -f '{{.State.ExitCode}}' "$id")
+          docker rm "$id" > /dev/null
+          [ "$code" = 0 ] || { echo "::error::the add-on ended with status $code"; exit 1; }
+
