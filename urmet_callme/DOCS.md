@@ -137,22 +137,10 @@ a ring and a press is very welcome.
 Each entrance/panel gets its own **doorbell `event` entity** (`device_class: doorbell`, named from
 your own devices - one _"… doorbell"_ per entrance) that fires a **`ring`** event when **that**
 panel rings - routed to the correct door by its topological code, so an automation can open the
-matching camera. The event's attributes include `caller`, `topological_code`, and `matched`. When
-the ring carries a `Subject` header, the event also has `caller_id` and `caller_type`, the calling
-device as the intercom names it. On a 2Voice station every ring comes from the indoor station, so
-its one doorbell fires for all entrance panels; `caller_id` is what tells them apart (for example
-`mcp` and `mcs` on a two-panel 1760/16). The add-on logs the id with each ring
-(`DOORBELL RING … [callingstation_caller mcs]`), so ring each panel once to learn its id, then
-condition on it:
-
-```yaml
-triggers:
-  - trigger: state
-    entity_id: event.casa_doorbell
-conditions:
-  - condition: template
-    value_template: "{{ trigger.to_state.attributes.caller_id == 'mcp' }}"
-```
+matching camera. A 2Voice station has one doorbell for all its panels (see below). The event's
+attributes include `caller`, `topological_code`, and `matched`. When the ring carries a `Subject`
+header, the event also has `caller_id` and `caller_type`, the calling device as the intercom names
+it.
 
 Each ring is recorded in the HA logbook; automations trigger on the event.
 
@@ -164,6 +152,40 @@ The add-on never answers the doorbell call for the ring notification (no media n
 phone is undisturbed. Disable the feature with the `doorbell` option. The camera video stream is a
 separate, opt-in feature (see **Video** below). Past rings are visible in the doorbell event's
 history (HA logbook).
+
+**2Voice: which panel rang.** Every ring of a 2Voice station comes from the indoor station, so the
+place has one doorbell, which fires for all its entrance panels. `caller_id` gives the kind of panel
+that rang: on the 1760 stations seen so far, `mcp` is the main panel and `mcs` a secondary one. With
+one secondary panel that tells the two apart. With two it does not: both ring as `mcs`, and the
+event does not say which of them it was
+([#20](https://github.com/a-blaho/ha-urmet-callme/issues/20)). The add-on logs the id with each ring
+(`DOORBELL RING … [callingstation_caller mcs]`), so ring each panel once to see what yours send, then
+condition on it:
+
+```yaml
+triggers:
+  - trigger: state
+    entity_id: event.casa_doorbell
+conditions:
+  - condition: template
+    value_template: "{{ trigger.to_state.attributes.caller_id == 'mcp' }}"
+```
+
+**2Voice: opening the door of the panel that rings.** For this you do not need to know which panel it
+is. Press the place's own **door** or **gate** button while it rings (not one named after an
+entrance). The add-on answers the ring and sends the door or gate tone on that call, as the slider on
+the app's call screen does, so the tone goes to the panel that is calling.
+
+- Answering takes the call: the CallMe app on your phones stops ringing.
+- The press has to come during the ring. A later one places a new call, which starts on the first
+  panel.
+- In an automation, press it about a second after the event. A press that comes before the add-on
+  holds the ring places a call of its own, which a ringing station refuses, and the press fails.
+- A call that was up before the bell rang (an open camera, "… ready") takes the press instead, and
+  the tone goes to the panel that call shows.
+
+This follows the app and is not yet confirmed on a station with several panels: try it with each
+panel before you rely on it, and please report what you see.
 
 ### Video (optional, experimental)
 
@@ -301,10 +323,11 @@ only switches while the call's sound is off. When the sound is on (`video_2voice
 announcement on the camera call), a press **calls the station again** instead: the picture holds for
 a few seconds, and the station's relays click. While a panel is shown, the door/gate buttons open
 *that* panel's door and gate (the tone goes on the camera call). A door/gate press with the camera
-closed always reaches the first panel, and a new camera call always starts on it. The station may
-cycle through empty positions as well (a 1760/16U with two cameras cycles four: two cameras, then a
-frozen and a black picture), so keep pressing to get back to the first panel. The button does
-nothing when no call is up (the log says so)
+closed reaches the first panel, unless the bell is ringing (see [Doorbell](#doorbell-event-entity)),
+and a new camera call always starts on the first panel. The station may cycle through empty positions
+as well (a 1760/16U with two cameras cycles four: two cameras, then a frozen and a black picture), so
+keep pressing to get back to the first panel. The button does nothing when no call is up (the log
+says so)
 ([#20](https://github.com/a-blaho/ha-urmet-callme/issues/20)).
 
 Like the app, each switch is followed by a **3 s pause** (the app hides its door slider and next arrow

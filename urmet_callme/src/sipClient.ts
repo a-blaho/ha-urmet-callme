@@ -76,10 +76,11 @@ export function callerName(from: string): string {
 
 /** The calling device from an INVITE's `Subject` header (compact form `s`), a JSON object such as
  *  `{"type":"standard_call","from":{"type":"callingstation_caller","id":"mcp"},"to":{...}}`. A 2Voice
- *  ring always comes From the indoor station, so `from.id` is what tells its entrance panels apart
- *  (observed: `mcp` / `mcs` on a two-panel 1760/16). The official app reads `from.alias` and
- *  `from.type` (SubjectHeader / HeaderDeviceInfo); `id` is the same object's third field. Returns {}
- *  when the header is absent or not that JSON. */
+ *  ring always comes From the indoor station; `from.id` is the kind of panel that rang, not which one
+ *  (observed on 1760 stations: `mcp` the main panel, `mcs` a secondary one, and the same `mcs` for both
+ *  where there are two). The official app reads `from.alias` and `from.type` (SubjectHeader /
+ *  HeaderDeviceInfo); `id` is the same object's third field. Returns {} when the header is absent or
+ *  not that JSON. */
 export function subjectCaller(headers: Record<string, string>): {
   id?: string;
   type?: string;

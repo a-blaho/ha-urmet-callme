@@ -13,8 +13,9 @@ export interface DoorbellRing {
   placeId: string;
   from: string; // raw From header of the panel's INVITE
   caller: string; // human-readable caller (name/uri)
-  // The calling device from the INVITE's Subject header (see subjectCaller): on a 2Voice station with
-  // several entrance panels, `callerId` is what tells them apart. Absent when the header is.
+  // The calling device from the INVITE's Subject header (see subjectCaller): on a 2Voice station
+  // `callerId` is the kind of panel that rang (main or secondary), not which one. Absent when the
+  // header is.
   callerId?: string;
   callerType?: string;
 }

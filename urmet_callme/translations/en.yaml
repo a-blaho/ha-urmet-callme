@@ -8,8 +8,8 @@ configuration:
   doorbell:
     name: Doorbell events
     description: >-
-      Expose a doorbell event entity per panel that fires when it rings. Requires the indoor monitor
-      set to "remote" so the panel forwards the ring.
+      Expose a doorbell event entity per panel (2Voice stations have one for all their panels) that
+      fires when it rings. Requires the indoor monitor set to "remote" so the panel forwards the ring.
   video:
     name: Entrance camera video
     description: >-
