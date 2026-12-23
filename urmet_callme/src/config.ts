@@ -33,7 +33,6 @@ export interface Config {
   door2voicePrewarmHoldMs: number; // 2Voice: how long a "ready" (pre-warm) press keeps the call open
   door2voiceToneAfterAudioMs: number; // 2Voice: a call's first door/gate tone this long after the station's first audio
   door2voiceToneMaxWaitMs: number; // 2Voice: ...and this long after the call's media at the latest
-  door2voiceDtmf: DtmfMethod; // 2Voice: how tones go out (rfc2833: in the call's audio; sip_info: SIP INFO; both)
   announceOpenAudio: boolean; // 2Voice announcements: send the open-audio digit ('4') before the clip
   announceTtsEngine?: string; // TTS entity for spoken announcements (none = the first one HA has)
   announceTtsLanguage?: string;
@@ -45,10 +44,6 @@ export interface Config {
 }
 
 const LOG_LEVELS = ["debug", "info", "warn", "error"] as const;
-// How a 2Voice door/gate tone goes out: rfc2833 = a telephone-event in the call's audio (RTP), sip_info
-// = a SIP INFO request on the call, both = each of them (a station that acts on both opens twice).
-const DTMF_METHODS = ["rfc2833", "sip_info", "both"] as const;
-export type DtmfMethod = (typeof DTMF_METHODS)[number];
 export type LogLevel = (typeof LOG_LEVELS)[number];
 
 export type Env = Record<string, string | undefined>;
@@ -192,7 +187,6 @@ export function readOptions(options: unknown, env: Env): { config: Config; probl
     door2voicePrewarmHoldMs: src.whole("door_open_2voice_prewarm_hold", undefined, 1, 60, 15) * 1000,
     door2voiceToneAfterAudioMs: src.whole("door_open_2voice_tone_after_audio", undefined, 0, 5000, 500),
     door2voiceToneMaxWaitMs: src.whole("door_open_2voice_tone_max_wait", undefined, 0, 10000, 3000),
-    door2voiceDtmf: src.word("door_open_2voice_dtmf", "DOOR_2VOICE_DTMF", DTMF_METHODS, "rfc2833"),
     announceOpenAudio: src.flag("announce_open_audio", "ANNOUNCE_OPEN_AUDIO", true),
     announceTtsEngine: src.name("announce_tts_engine", "ANNOUNCE_TTS_ENGINE"),
     announceTtsLanguage: src.name("announce_tts_language", "ANNOUNCE_TTS_LANGUAGE"),

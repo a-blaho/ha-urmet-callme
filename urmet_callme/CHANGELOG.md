@@ -11,11 +11,6 @@ its own audio (1-2 s there), so the first tone of a call now waits for that audi
 (3 s) at the latest. A press on a call already up (keep-alive, "… ready", the camera) is sent as
 before. Measured there: about 2.3 s from a press during a ring to the tone.
 
-- New option `door_open_2voice_dtmf`: `rfc2833` (the default, unchanged), `sip_info` or `both` (as
-  CallMe Uin sends them). With `both` that 1760/16 acts on each copy and opens twice.
-- SIP INFO requests the station sends during a call are logged (diagnostics only; that station
-  sent none).
-
 ## 1.6.1
 
 A large maintenance release. The add-on behaves like the official app in more places, recovers by

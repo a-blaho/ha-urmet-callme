@@ -195,22 +195,6 @@ static void ring_over(LinphoneCall *call, const char *message) {
   report(EV_OVER, call);
 }
 
-/* A SIP INFO the station sends inside a call (or a ring's early dialog), logged whole. CallMe Five
- * 2.6.1 reads a REFER_FROM header there, a Subject-like JSON whose from.alias it then shows as the
- * caller. A 1760/16 (fw 1.6.0-4) sent none on rings and answered rings; nothing acts on them. */
-static void on_info(LinphoneCore *lc, LinphoneCall *call, const LinphoneInfoMessage *msg) {
-  (void)lc;
-  const char *refer = linphone_info_message_get_header(msg, "REFER_FROM");
-  const LinphoneContent *ct = linphone_info_message_get_content(msg);
-  const char *type = ct ? linphone_content_get_type(ct) : NULL;
-  const char *sub = ct ? linphone_content_get_subtype(ct) : NULL;
-  const char *body = ct ? linphone_content_get_utf8_text(ct) : NULL;
-  const char *which = call == g_ring ? "ring" : call == g_call ? "call" : "other";
-  slog("[station] INFO from the station (%s, state %s): REFER_FROM=%.400s content=%s/%s body=%.400s\n", which,
-       call ? linphone_call_state_to_string(linphone_call_get_state(call)) : "-", refer ? refer : "-",
-       type ? type : "-", sub ? sub : "-", body ? body : "-");
-}
-
 static void on_call_state(LinphoneCore *lc, LinphoneCall *call,
                           LinphoneCallState state, const char *message) {
   (void)lc;
@@ -720,7 +704,6 @@ int main(int argc, char **argv) {
   LinphoneCoreCbs *cbs = linphone_factory_create_core_cbs(linphone_factory_get());
   linphone_core_cbs_set_call_state_changed(cbs, on_call_state);
   linphone_core_cbs_set_registration_state_changed(cbs, on_reg_state);
-  linphone_core_cbs_set_info_received(cbs, on_info);
   LpSetup setup = {
       .tag = "[station]",
       .user = in_user,

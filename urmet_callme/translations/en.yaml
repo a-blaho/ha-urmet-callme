@@ -75,12 +75,6 @@ configuration:
     description: >-
       The first door/gate tone of a call is sent at the latest this long after the call is
       connected, even if no station audio was heard. 0 sends it at once. Default 3000.
-  door_open_2voice_dtmf:
-    name: 2Voice tone method
-    description: >-
-      How the door/gate tones are sent: rfc2833 (a tone event inside the call's audio, the
-      default), sip_info (a SIP INFO request on the call, as the legacy CallMe app sends them) or
-      both (as CallMe Uin sends them). A station that acts on both opens twice with both.
   announce_tts_engine:
     name: Announcement TTS engine (optional)
     description: >-

@@ -231,7 +231,6 @@ async function main() {
       prewarmHoldMs: cfg.door2voicePrewarmHoldMs,
       toneAfterAudioMs: cfg.door2voiceToneAfterAudioMs,
       toneMaxWaitMs: cfg.door2voiceToneMaxWaitMs,
-      dtmfMethod: cfg.door2voiceDtmf,
       talkDtmf: cfg.announceOpenAudio ? "4" : "",
       audioAtStart: cfg.video2voiceAudio,
       video: cfg.video,
