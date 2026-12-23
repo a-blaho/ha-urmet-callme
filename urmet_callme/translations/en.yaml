@@ -64,6 +64,17 @@ configuration:
     description: >-
       How long a "ready" (pre-warm) button press keeps the call open, so a following door/gate press
       is instant. Longer keeps the 2Voice line engaged for longer.
+  door_open_2voice_tone_after_audio:
+    name: 2Voice door tone after station audio (ms)
+    description: >-
+      The first door/gate tone of a call is sent this long after the station starts sending its
+      audio, which is when it has connected the entrance panel to the call. A tone sent before that
+      is lost. Default 500.
+  door_open_2voice_tone_max_wait:
+    name: 2Voice door tone maximum wait (ms)
+    description: >-
+      The first door/gate tone of a call is sent at the latest this long after the call is
+      connected, even if no station audio was heard. 0 sends it at once. Default 3000.
   announce_tts_engine:
     name: Announcement TTS engine (optional)
     description: >-

@@ -443,12 +443,24 @@ static void op_publish(void *ctx, const char *url) {
   if (*url) g_tap_gen++; /* a call already up sends its video there from the next keyframe */
 }
 
+/* Audio packets the station has sent on the call that is up (0 = none yet, or no call). */
+static long audio_recv_now(void) {
+  if (!g_call || g_call_over || linphone_call_get_state(g_call) != LinphoneCallStreamsRunning) return 0;
+  LinphoneCallStats *st = linphone_call_get_audio_stats(g_call);
+  if (!st) return 0;
+  const rtp_stats_t *r = linphone_call_stats_get_rtp_stats(st);
+  long n = r ? (long)r->packet_recv : 0;
+  linphone_call_stats_unref(st);
+  return n;
+}
+
 /* What the media threads say at this moment (h264tap.h, talkout.h). */
 static void op_look(void *ctx, StationInputs *out) {
   (void)ctx;
   time_t drained = g_last_drain;
   long long ago = drained ? (long long)(time(NULL) - drained) * 1000 : -1;
   StationInputs in = {
+      .audio_recv = audio_recv_now(),
       .keyframe_seen = g_keyframe_seen,
       .drained_ms_ago = drained ? (ago < 0 ? 0 : ago) : -1,
       .want_keyframe = g_tap_want_keyframe && g_call && !g_call_over &&
@@ -551,6 +563,12 @@ static StationConfig config_from_env(long long keepalive_ms) {
        * reported sent. liblinphone leaves 200 ms between the tones of a sequence of its own and
        * calls a tone 250 ms long when it describes one; 300 leaves room on both. */
       .tone_gap_ms = env_ms("STATION_TONE_GAP_MS", 300),
+      /* The first door/gate tone of a call goes this long after the station's first audio
+       * on it (the panel is connected then), and this long after the call's media at the latest
+       * (stationcore.h station_media_up, station_tick). Options door_open_2voice_tone_after_audio
+       * and door_open_2voice_tone_max_wait (twoVoiceStation.ts). */
+      .first_tone_ms = env_ms("STATION_FIRST_TONE_MS", 3000),
+      .tone_after_audio_ms = env_ms("STATION_TONE_AFTER_AUDIO_MS", 500),
       /* The '4' that opens the entrance's sound, when the call did not take it (liblinphone
        * refused the tone: nothing went out), is tried again on that call after this. */
       .audio_retry_ms = 1000,

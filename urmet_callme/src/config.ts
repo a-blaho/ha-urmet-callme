@@ -31,6 +31,8 @@ export interface Config {
   micOpenAtStart: boolean; // Ipercom two-way audio: answer camera calls with the audio open; the switch only mutes
   door2voiceKeepaliveMs: number; // 2Voice: hold the call open this long for instant door-then-gate (0 = off)
   door2voicePrewarmHoldMs: number; // 2Voice: how long a "ready" (pre-warm) press keeps the call open
+  door2voiceToneAfterAudioMs: number; // 2Voice: a call's first door/gate tone this long after the station's first audio
+  door2voiceToneMaxWaitMs: number; // 2Voice: ...and this long after the call's media at the latest
   announceOpenAudio: boolean; // 2Voice announcements: send the open-audio digit ('4') before the clip
   announceTtsEngine?: string; // TTS entity for spoken announcements (none = the first one HA has)
   announceTtsLanguage?: string;
@@ -183,6 +185,8 @@ export function readOptions(options: unknown, env: Env): { config: Config; probl
     micOpenAtStart: src.flag("two_way_audio_open_at_start", "TWO_WAY_AUDIO_OPEN_AT_START", true),
     door2voiceKeepaliveMs: src.whole("door_open_2voice_keepalive", undefined, 0, 60, 4) * 1000,
     door2voicePrewarmHoldMs: src.whole("door_open_2voice_prewarm_hold", undefined, 1, 60, 15) * 1000,
+    door2voiceToneAfterAudioMs: src.whole("door_open_2voice_tone_after_audio", undefined, 0, 5000, 500),
+    door2voiceToneMaxWaitMs: src.whole("door_open_2voice_tone_max_wait", undefined, 0, 10000, 3000),
     announceOpenAudio: src.flag("announce_open_audio", "ANNOUNCE_OPEN_AUDIO", true),
     announceTtsEngine: src.name("announce_tts_engine", "ANNOUNCE_TTS_ENGINE"),
     announceTtsLanguage: src.name("announce_tts_language", "ANNOUNCE_TTS_LANGUAGE"),

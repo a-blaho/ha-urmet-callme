@@ -229,6 +229,8 @@ async function main() {
     twoVoice = new TwoVoiceStation(twoVoicePlaces, callme.realm, {
       keepaliveMs: cfg.door2voiceKeepaliveMs,
       prewarmHoldMs: cfg.door2voicePrewarmHoldMs,
+      toneAfterAudioMs: cfg.door2voiceToneAfterAudioMs,
+      toneMaxWaitMs: cfg.door2voiceToneMaxWaitMs,
       talkDtmf: cfg.announceOpenAudio ? "4" : "",
       audioAtStart: cfg.video2voiceAudio,
       video: cfg.video,

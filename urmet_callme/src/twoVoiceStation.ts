@@ -113,6 +113,8 @@ interface Helper {
 export interface TwoVoiceStationOptions {
   keepaliveMs: number; // >0: hold the call open this long after the last activity; 0: per press
   prewarmHoldMs: number; // how long a prewarm() (ready button) keeps the call open
+  toneAfterAudioMs?: number; // a call's first door/gate tone this long after the station's first audio (helper default 500)
+  toneMaxWaitMs?: number; // ...and this long after the call's media at the latest (helper default 3000)
   talkDtmf: string; // announcements: the open-audio digit sent first ("" = none)
   audioAtStart: boolean; // `video_2voice_audio`: open the station's audio on every camera call
   video?: boolean; // 2Voice video is on: the pre-warm places the camera call (the app's camera screen)
@@ -304,6 +306,8 @@ export class TwoVoiceStation implements CameraService {
       STATION_DATA_DIR: dataDir,
       STATION_KEEPALIVE_MS: String(this.opts.keepaliveMs),
       STATION_PREWARM_HOLD_MS: String(this.opts.prewarmHoldMs),
+      ...(this.opts.toneAfterAudioMs !== undefined ? { STATION_TONE_AFTER_AUDIO_MS: String(this.opts.toneAfterAudioMs) } : {}),
+      ...(this.opts.toneMaxWaitMs !== undefined ? { STATION_FIRST_TONE_MS: String(this.opts.toneMaxWaitMs) } : {}),
       STATION_IDLE_SECONDS: String(IDLE_SECONDS),
       STATION_UUID: stationHelperUuid(p.incomingUser, p.id),
       STATION_AUDIO_IN: talkFifoOf(p.id),

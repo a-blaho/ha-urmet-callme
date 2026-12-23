@@ -86,6 +86,8 @@ typedef struct StationConfig {
   long long redial_delay_ms; /* between a call's end and the next call to the station */
   long long swap_pause_ms;   /* after a '3': no door or gate tone and no further '3' (the app's 3 s) */
   long long tone_gap_ms;     /* from one tone to the next */
+  long long first_tone_ms;   /* from a call's media to its first door/gate tone at the latest (0 = at once) */
+  long long tone_after_audio_ms; /* ...or this long after the station's first audio, if sooner */
   long long audio_retry_ms;  /* an open-audio digit the call did not take is tried again after this */
   long long idle_ms;         /* the camera stops when no viewer took its picture for this long */
   long long keyframe_ms;     /* a picture that is expected may take this long to start */
@@ -115,6 +117,7 @@ typedef struct StationInputs {
   int talk_active;          /* an announcement's clip is playing */
   long talk_clips;          /* clips played to their end so far */
   int mic_active;           /* the viewer's microphone is being heard */
+  long audio_recv;          /* audio packets the station has sent on the call so far */
 } StationInputs;
 
 /* What the core has done to the world. A call here is always "the" call: there is one. */
@@ -187,6 +190,8 @@ typedef struct Station {
   int presses;                       /* ...as many as there are '1's and '2's in it */
   long long tone_free_ms;  /* no tone before this: the last one is still going out */
   long long swap_until_ms; /* ...and no door, gate or '3' before this: the pause after a '3' */
+  long long door_tone_from_ms; /* ...and no door or gate tone before this: the panel is connected by then */
+  int door_tone_hears;         /* the station's first audio on this call may still bring it forward */
   long long three_from_ms; /* ...and no '3' before this: a moment after the call's media came up */
 
   /* the call's audio */
@@ -402,6 +407,8 @@ static void st_end_call(Station *S, long long now, const char *why) {
   S->audio = ST_AUDIO_CLOSED;
   S->audio_failed = 0;
   S->tone_free_ms = S->swap_until_ms = S->audio_from_ms = 0; /* the next call's tones wait for nothing of this one's */
+  S->door_tone_from_ms = 0;
+  S->door_tone_hears = 0;
   S->warm_until_ms = 0;
   S->release = 0;
   if (S->again) {
@@ -551,7 +558,7 @@ static void st_send_due(Station *S, long long now) {
   if (S->queued == 0 || S->phase != ST_CALL_UP) return;
   const char head = S->queue[0];
   if (head == '1' || head == '2') { /* a door or gate press */
-    if (now < st_tone_at(S)) return;
+    if (now < st_tone_at(S) || now < S->door_tone_from_ms) return;
     st_pop(S);
     int ok = st_tone(S, head, now);
     ST_SAY(S, "[station] sent DTMF '%c' (%s)\nRESULT %c %s\n", head, ok ? "ok" : "FAILED", head, ok ? "ok" : "fail (DTMF not sent)");
@@ -662,6 +669,14 @@ static void station_media_up(Station *S, long long now) {
     S->again = 0;
     S->pos = 0; /* every call starts on the first panel */
     S->three_from_ms = now + S->cfg.switch_gap_ms;
+    /* The station connects the entrance panel to a call some time after the call's media is up:
+     * on a 1760/16 (fw 1.6.0-4) 1-2 s, when the station starts sending its own audio, its picture
+     * following at 2-3 s. A door or gate tone sent before that is lost (one at +0.05 s opened
+     * nothing; at +3 s it opened). In the app the tone comes from a press made while watching the
+     * picture, so seconds later. The first door/gate tone therefore waits for the station's first
+     * audio (station_tick) plus tone_after_audio_ms, and never longer than first_tone_ms. */
+    S->door_tone_from_ms = now + S->cfg.first_tone_ms;
+    S->door_tone_hears = S->cfg.first_tone_ms > 0;
   }
   if (st_showing(S)) st_expect_picture(S, now);
 }
@@ -910,6 +925,16 @@ static void station_command(Station *S, char c, const char *arg, long long now) 
 static void station_tick(Station *S, long long now) {
   const StationConfig *c = &S->cfg;
   S->ops->look(S->ctx, &S->in);
+
+  /* The station's first audio on the call: the panel is connected, and the first door or
+   * gate tone goes tone_after_audio_ms after it, if that is sooner than first_tone_ms. */
+  if (S->door_tone_hears && S->phase == ST_CALL_UP && S->in.audio_recv > 0) {
+    S->door_tone_hears = 0;
+    const long long at = now + c->tone_after_audio_ms;
+    if (at < S->door_tone_from_ms) S->door_tone_from_ms = at;
+    ST_SAY(S, "[station] station audio heard: door/gate tones from %lld ms on\n",
+           S->door_tone_from_ms > now ? S->door_tone_from_ms - now : 0);
+  }
 
   /* A call that is due to be placed again: once the station has released the line. Not while it
    * rings: it takes no call then, and the ring is not answered for this one, which would stop the

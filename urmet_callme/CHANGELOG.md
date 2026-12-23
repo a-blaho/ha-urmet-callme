@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.6.2
+
+**2Voice: the first door or gate press of a call opens.** On a new call, or a ring answered by a
+door/gate press, the tone went out as soon as the call's media was up, before the station had
+connected the entrance panel, and the station ignored it. Tried on a 1760/16 (fw 1.6.0-4): a tone
+at +0.05 s opened nothing, one at +3 s opened. The station connects the panel when it starts sending
+its own audio (1-2 s there), so the first tone of a call now waits for that audio plus
+`door_open_2voice_tone_after_audio` (500 ms), and goes out at `door_open_2voice_tone_max_wait`
+(3 s) at the latest. A press on a call already up (keep-alive, "… ready", the camera) is sent as
+before. Measured there: about 2.3 s from a press during a ring to the tone.
+
 ## 1.6.1
 
 A large maintenance release. The add-on behaves like the official app in more places, recovers by

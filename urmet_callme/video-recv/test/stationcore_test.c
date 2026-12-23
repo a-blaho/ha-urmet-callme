@@ -238,6 +238,79 @@ TEST(door_press) {
   CHECK(R.S.phase == ST_CALL_NONE, "no call is left");
 }
 
+/* The first door/gate tone of a call waits first_tone_ms after its media (a 1760/16 has not
+ * connected the panel before then), on a door call and on an answered ring alike; later tones on
+ * the same call only keep the tone gap. */
+static StationConfig g_first;
+TEST(first_tone_waits) {
+  Rig R;
+  g_first = CFG;
+  g_first.first_tone_ms = 3000;
+
+  rig(&R, &g_first);
+  cmd(&R, '1');
+  TOOK(&R, "place door", "the door call is placed");
+  media(&R);
+  run(&R, 2900);
+  TOOK(&R, "", "no tone in the first 3 s of the call's media");
+  run(&R, 150);
+  TOOK(&R, "tone 1|RESULT 1 ok", "the tone goes out 3 s after the media");
+  run(&R, g_first.keepalive_ms + 100);
+  TOOK(&R, "end", "the call ends on its keep-alive, counted from the tone");
+
+  rig(&R, &g_first);
+  CHECK(ring(&R) == 1, "the ring is held");
+  forget(&R);
+  cmd(&R, '1');
+  TOOK(&R, "answer", "the press answers the ring");
+  media(&R);
+  run(&R, 2900);
+  TOOK(&R, "", "no tone in the first 3 s of the answered ring");
+  run(&R, 150);
+  TOOK(&R, "tone 1|RESULT 1 ok", "the tone goes out 3 s after the answered ring's media");
+  cmd(&R, '2');
+  run(&R, g_first.tone_gap_ms + 50);
+  TOOK(&R, "tone 2|RESULT 2 ok", "a later press on the same call is not held back again");
+
+  /* the station's first audio brings the first tone forward: tone_after_audio_ms after it */
+  g_first.tone_after_audio_ms = 500;
+  rig(&R, &g_first);
+  CHECK(ring(&R) == 1, "the ring is held");
+  forget(&R);
+  cmd(&R, '1');
+  TOOK(&R, "answer", "the press answers the ring");
+  media(&R);
+  run(&R, 1200);
+  TOOK(&R, "", "no tone while the station sends no audio");
+  R.in.audio_recv = 1;
+  run(&R, 450);
+  TOOK(&R, "", "not at once when its audio starts");
+  run(&R, 100);
+  TOOK(&R, "tone 1|RESULT 1 ok", "but tone_after_audio_ms after it, well before first_tone_ms");
+
+  /* ...and never past first_tone_ms: audio that starts late does not push the tone later */
+  rig(&R, &g_first);
+  cmd(&R, '2');
+  TOOK(&R, "place door", "a gate press places the call");
+  media(&R);
+  run(&R, 2800);
+  R.in.audio_recv = 1;
+  run(&R, 250);
+  TOOK(&R, "tone 2|RESULT 2 ok", "the tone goes at first_tone_ms, not tone_after_audio_ms after late audio");
+
+  /* the next call waits for its own audio: what was heard on the last one counts for nothing */
+  R.in.audio_recv = 0;
+  run(&R, g_first.keepalive_ms + 100);
+  TOOK(&R, "end", "the call ends on its keep-alive");
+  cmd(&R, '1');
+  TOOK(&R, "place door", "a new door call");
+  media(&R);
+  run(&R, 2900);
+  TOOK(&R, "", "no tone before its own audio or first_tone_ms");
+  run(&R, 150);
+  TOOK(&R, "tone 1|RESULT 1 ok", "and the tone at first_tone_ms");
+}
+
 TEST(tones_one_at_a_time) {
   Rig R;
   rig(&R, &CFG);
@@ -2393,6 +2466,7 @@ TEST(receives_only) {
 
 int main(void) {
   RUN(door_press, "a door press: the call, the tone at its media, the keep-alive");
+  RUN(first_tone_waits, "the first door/gate tone waits first_tone_ms after the media");
   RUN(tones_one_at_a_time, "tones go out one at a time, in the order of the presses");
   RUN(press_waits_too_long, "a press that waits too long for its turn is given up");
   RUN(call_refused, "a refused call fails the presses and is not tried again");
