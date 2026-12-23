@@ -29,7 +29,8 @@ urmet_callme/
   deploy-local.sh push a working tree to a Home Assistant box as a local add-on
 .github/workflows CI (typecheck, tests, build, compile the helpers, version/changelog, shellcheck, and
                   a build of the image on both architectures that is not pushed); the release
-                  images are built only by a v<version> tag
+                  (images, then the v<version> tag and the GitHub release) follows by itself once
+                  CI has passed on main with a version in config.yaml that has no tag yet
 reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the protocol notes
                   derived from them (Urmet's IP; see its README.md). Never commit, never copy from it.
 ```
@@ -469,7 +470,9 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
   `video-recv/test/tls_check.sh` holds the helpers' checks and the bundle.
 - **Versioning.** `config.yaml` and `package.json` versions must match and `CHANGELOG.md` must have a
   `## <version>` section (CI enforces it). Changing options/schema needs a version bump for the
-  Supervisor to pick the schema up.
+  Supervisor to pick the schema up. Merging a version bump publishes it (`builder.yml`), with the
+  CHANGELOG section as the release's text: bump only what is ready to go out, and never tag by hand (a
+  version that has its tag is not built).
 
 ## Build, test, deploy
 

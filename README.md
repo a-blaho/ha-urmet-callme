@@ -90,8 +90,9 @@ CI (`.github/workflows/ci.yml`) runs those on every pull request and push to `ma
 compiles the two liblinphone helpers on Ubuntu 24.04 and runs their unit tests and whole calls
 against stand-ins for Urmet's server, a panel and a station; checks that config.yaml, package.json
 and the CHANGELOG agree on the version; runs shellcheck; and builds the image on both architectures
-without pushing it. Images are built and pushed only by a `v<version>` tag (`builder.yml`), which
-must match `config.yaml`. To try a change on your own Home Assistant first, see
+without pushing it. A new version releases itself: once CI has passed on `main` and the version in
+`config.yaml` has no `v<version>` tag yet, `builder.yml` builds and pushes the images, then creates the
+tag and a GitHub release with that version's CHANGELOG section. To try a change on your own Home Assistant first, see
 `urmet_callme/deploy-local.sh`.
 
 ## License

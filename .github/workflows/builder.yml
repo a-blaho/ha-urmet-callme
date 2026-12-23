@@ -1,5 +1,11 @@
-name: Build add-on images
+name: Release
 
+# Releases a new add-on version by itself: once CI has passed on a push to main, and the version in
+# urmet_callme/config.yaml has no v<version> tag yet, this builds and pushes the images, and then
+# creates the tag and the GitHub release, with that version's CHANGELOG.md section as its text. The
+# tag comes last, so a build that failed leaves none: re-run it, or let the next push to main try
+# again. A version that has its tag is never built again. So merging a version bump publishes it.
+#
 # Builds and pushes the per-architecture add-on images to GHCR using Home Assistant's COMPOSABLE
 # builder actions. The old monolithic `home-assistant/builder` action is deprecated and being removed
 # (it also breaks `@master`), so this uses the replacement `actions/*` from the same repo:
@@ -8,43 +14,61 @@ name: Build add-on images
 #     ghcr.io/a-blaho/<arch>-addon-urmet-callme -- exactly the {arch} placeholder in config.yaml, which
 #     is what the Supervisor pulls. aarch64 builds on a NATIVE ARM runner (no QEMU).
 #   - build-image: builds urmet_callme/Dockerfile with Buildx, adds the io.hass.* labels, and pushes.
-# The image TAG is the add-on version read from config.yaml (the Supervisor pulls image:<that version>),
-# NOT the git tag. Cosign signing is off for now (add `cosign: "true"` + `id-token: write` to enable).
+# The image TAG is the add-on version read from config.yaml (the Supervisor pulls image:<that version>).
+# Cosign signing is off for now (add `cosign: "true"` + `id-token: write` to enable).
 #
 # LAUNCH: after the first successful run, confirm the images exist and are PUBLIC under
 # ghcr.io/a-blaho/*-addon-urmet-callme, then keep config.yaml `image:` set.
 
 on:
-  push:
-    tags:
-      - "v*"
-  workflow_dispatch:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch: # by hand, from main: the same, without waiting for CI
 
 permissions:
   contents: read
 
+concurrency:
+  # One release at a time, never stopped halfway. A pull request's CI starts a run too, which does
+  # nothing: it gets a group of its own, or it would take the place of a release that waits.
+  group: ${{ github.event.workflow_run.event == 'pull_request' && github.run_id || 'release' }}
+
+env:
+  # The commit CI has passed on, which main may have moved on from since.
+  COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
+
 jobs:
   init:
-    name: Initialize build
+    name: Is there a new version?
+    # A fork's pull request can come from a branch called main too: only this repository's own
+    # pushes count, or its code would be built and published with this workflow's permissions.
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       version: ${{ steps.version.outputs.version }}
+      new: ${{ steps.version.outputs.new }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.COMMIT }}
 
-      - name: Read add-on version (the tag the Supervisor pulls)
+      - name: Read the add-on version, and whether it has been released
         id: version
         run: |
           v=$(grep -E '^version:' urmet_callme/config.yaml | sed -E 's/^version:[[:space:]]*"?([^"]+)"?.*/\1/')
+          [ -n "$v" ] || { echo "::error::no version in config.yaml"; exit 1; }
+          tag=$(git ls-remote --tags origin "refs/tags/v$v")
+          if [ -n "$tag" ]; then new=false; else new=true; fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
-          echo "Building version: $v"
-          # A v* tag must name the version in config.yaml: the image tag the Supervisor pulls
-          # comes from config.yaml, so a mismatched git tag would publish under the wrong version.
-          if [[ "$GITHUB_REF" == refs/tags/v* && "${GITHUB_REF#refs/tags/v}" != "$v" ]]; then
-            echo "::error::git tag ${GITHUB_REF#refs/tags/} does not match config.yaml version $v"
-            exit 1
-          fi
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+          echo "Version $v, to be released: $new" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Prepare build matrix
         id: matrix
@@ -56,6 +80,7 @@ jobs:
   build:
     name: Build ${{ matrix.arch }}
     needs: init
+    if: needs.init.outputs.new == 'true'
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read # check out the code
@@ -65,6 +90,8 @@ jobs:
       matrix: ${{ fromJSON(needs.init.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.COMMIT }}
 
       - name: Build and push ${{ matrix.arch }}
         uses: home-assistant/builder/actions/build-image@2026.09.0
@@ -79,3 +106,27 @@ jobs:
           push: "true"
           cosign: "false"
           container-registry-password: ${{ secrets.GITHUB_TOKEN }}
+
+  release:
+    name: Tag and release
+    needs: [init, build] # both images are there
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the tag and the release
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.COMMIT }}
+
+      - name: Create the tag and the release from the changelog
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.init.outputs.version }}
+        run: |
+          # The lines between this version's heading and the next one's.
+          awk -v heading="## $VERSION" '
+            /^## / { on = ($0 == heading); next }
+            on' urmet_callme/CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md" \
+            || { echo "::error::CHANGELOG.md says nothing about $VERSION"; exit 1; }
+          gh release create "v$VERSION" --target "$COMMIT" --title "v$VERSION" --notes-file "$RUNNER_TEMP/notes.md"

@@ -1,7 +1,7 @@
 name: CI
 
-# Runs on every pull request and push to main (the release build in builder.yml only runs on a
-# v* tag, so without this a broken commit was first noticed when tagging a release).
+# Runs on every pull request and push to main. When it passes on main, builder.yml releases the
+# version in config.yaml if it has not been released yet; it finds this workflow by its name.
 #   - control plane: install, type-check (tests included), unit tests, production build
 #   - helpers: compile recv.c / station.c against the same liblinphone the image uses (Ubuntu 24.04),
 #     run the unit tests of the live microphone reader, the camera relay and the 2Voice call logic
@@ -106,7 +106,7 @@ jobs:
         run: shellcheck -S warning urmet_callme/stream.sh urmet_callme/talk.sh urmet_callme/deploy-local.sh urmet_callme/video-recv/test/tls_check.sh urmet_callme/video-recv/test/helpers_check.sh
 
   image:
-    # The release images are built only by a v<version> tag (builder.yml), so a Dockerfile that no
+    # The release images are built only for a new version (builder.yml), so a Dockerfile that no
     # longer builds (a helper's new header that is not copied, a package that is gone) was first seen
     # while releasing. A plain docker build on a runner of each architecture; nothing is pushed.
     name: Build the image (${{ matrix.arch }})
