@@ -600,9 +600,23 @@ static LinphoneCore *lp_create_core(const LpSetup *s, LinphoneCoreCbs *cbs) {
    * known here, and nobody who works on this owns a station: one that acted on both would open
    * twice, or step two cameras on. The setting is therefore made explicit as what has been
    * running, here, after the start, where it takes effect. Do not change it without a station to
-   * try it on. */
-  linphone_core_set_use_info_for_dtmf(lc, FALSE);
-  linphone_core_set_use_rfc2833_for_dtmf(lc, TRUE);
+   * try it on.
+   * The method can be chosen with LP_DTMF_METHOD (the station helper gets it from the option
+   * door_open_2voice_dtmf): "rfc2833" (the default: a telephone-event in the call's audio),
+   * "sip_info" (a SIP INFO request on the call, as the legacy app sends them) or "both" (as CallMe
+   * Five 2.6.1 sends them: use_info=1 and use_rfc2833=1). Tried on a 1760/16 (fw 1.6.0-4): it acts
+   * on the tone in the audio, and with "both" it acts on each copy, so the door opens twice, the
+   * INFO's opening a second or more after the other (it travels through the cloud's SIP proxies).
+   * A door tone that changes nothing there is one sent too early (stationcore.h door_tone_from_ms),
+   * not one sent the wrong way. Unset (the Ipercom helper, recv) keeps the setting above. */
+  {
+    const char *dm = getenv("LP_DTMF_METHOD");
+    const int info = dm && (strcmp(dm, "sip_info") == 0 || strcmp(dm, "both") == 0);
+    const int rfc = !(dm && strcmp(dm, "sip_info") == 0);
+    linphone_core_set_use_info_for_dtmf(lc, info ? TRUE : FALSE);
+    linphone_core_set_use_rfc2833_for_dtmf(lc, rfc ? TRUE : FALSE);
+    TAP_LOG("%s tones go out as: %s\n", s->tag, info && rfc ? "RFC 2833 and SIP INFO" : info ? "SIP INFO" : "RFC 2833");
+  }
 
   /* A CALL'S SOUND AND PICTURE ON PORTS OF THEIR OWN. Left to itself liblinphone takes every
    * call's sound on port 7078 and its picture on 9078, whoever runs it. The add-on runs one

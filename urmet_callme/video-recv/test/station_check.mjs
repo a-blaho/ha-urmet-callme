@@ -227,6 +227,10 @@ try {
   await step("W opens the call ahead of a press: with video on it is the camera call, no tone; a press rides it; it ends after the hold", async () => {
     st.say("W");
     const c = await up("camera");
+    // The station's own sound, as a real one sends it once the panel is connected: the first door
+    // or gate tone of a call waits for it (door_open_2voice_tone_after_audio), and for up to
+    // door_open_2voice_tone_max_wait without it.
+    media.sound(readSdp(c.offer).audio);
     await st.expect(/^\[station\] pre-warm: opening the camera call/);
     st.say("W");
     await st.expect("[station] pre-warm: a call is already up");
@@ -237,6 +241,7 @@ try {
     await sounded("1");
     await st.expect("[station] keep-alive idle -> hanging up", HOLD + KEEP + 4000);
     await c.sent("BYE");
+    media.stop();
   });
 
   await step("V: CAMERA ok, the camera call, and nothing to hear while it rings; CAMERA live at its first keyframe, the picture and the station's sound at the viewer; a viewer who comes anew gets the same call, from a keyframe; CAMERA end when nobody watches, then the call ends", async () => {
