@@ -170,6 +170,21 @@ reverse-engineering/  GIT-IGNORED: the official apps, their jadx output and the 
   `lp_create_core` now sets that mode after the start, where it takes, and `station_check.mjs`
   holds it (a tone in the sound, none as a request). Do not change it to the apps' way without a
   station to try it on: it changes what a station gets for every door press.
+  One owner has tried both ways at once (1760/16, fw 1.6.0-4): it acted on each, and the door
+  opened twice.
+- **A 2Voice call's first door or gate tone waits for the station's sound.** The station connects
+  the entrance panel some time after the call's media is up, and a tone sent before that is lost,
+  while liblinphone reports it sent and the press reads as done. Up to 1.6.1 the tone went out at
+  the media: on that 1760/16 one at +0.05 s opened nothing and one at +3 s opened. The app never
+  meets this: its door slider comes only once the call is answered, so its tone is seconds later.
+  So the core holds the first `1` or `2` of every call it places or answers until `tone_after_audio_ms`
+  (500) after the station's first audio packet (`audio_recv`, 1-2 s into the call there), and
+  `first_tone_ms` (3 s) after the media at the latest, for a station that sends no sound
+  (`door_tone_from_ms` in `stationcore.h`; the options `door_open_2voice_tone_after_audio` and
+  `door_open_2voice_tone_max_wait`). It holds back those two only, never the `3` or the `4`, and
+  not a press on a call that has been up for longer. Do not take the wait out to make a press
+  faster: `first_tone_waits` in `stationcore_test.c` holds it, but no stand-in shows a door that
+  stays shut. The way to an instant press is a call already up (keep-alive, "… ready").
 - **The library makes no sound of its own.** liblinphone is a phone: it rings for a call that comes
   in (a file, decoded for as long as the call rings), plays a busy tone for one that is refused
   and two beeps at a call's end, all of it on the playback device, which in the helpers is the tap

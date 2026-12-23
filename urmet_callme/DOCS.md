@@ -183,9 +183,11 @@ the app's call screen does, so the tone goes to the panel that is calling.
   holds the ring places a call of its own, which a ringing station refuses, and the press fails.
 - A call that was up before the bell rang (an open camera, "… ready") takes the press instead, and
   the tone goes to the panel that call shows.
+- The door opens about two to three seconds after the press: the tone waits until the station has connected
+  the panel. Before 1.6.2 it did not wait, and a station could ignore it.
 
-This follows the app and is not yet confirmed on a station with several panels: try it with each
-panel before you rely on it, and please report what you see.
+An owner of a 1760/16 with several secondary panels has confirmed this (fix of 1.6.2). On another model,
+try it with each panel before you rely on it, and please report what you see.
 
 ### Video (optional, experimental)
 
