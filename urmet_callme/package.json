@@ -12,7 +12,7 @@
     "deploy": "./deploy-local.sh"
   },
   "dependencies": {
-    "mqtt": "^5.18.0"
+    "mqtt": "^5.18.1"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",
