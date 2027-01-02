@@ -901,10 +901,13 @@ export class MqttBridge {
       ...(ring.callerId ? { caller_id: ring.callerId } : {}),
       ...(ring.callerType ? { caller_type: ring.callerType } : {}),
     });
+    // "… ringing" goes on before the event fires: Home Assistant checks the conditions of an
+    // automation the event triggers before it reads the next message, so a "ringing is on" condition
+    // would otherwise find it still off. Without its call the ring's end could not be told: its
+    // doorbells' "… ringing" stay as they are.
+    if (ring.callId && targets.length) this.startRinging(ring.placeId, ring.callId, targets);
     for (const t of targets)
       this.client.publish(`urmet/callme/${t.uid}/event`, payload);
-    // Without its call the ring's end could not be told: its doorbells' "… ringing" stay as they are.
-    if (ring.callId && targets.length) this.startRinging(ring.placeId, ring.callId, targets);
     if (matched.length)
       log.info(
         `doorbell ring: ${matched.map((m) => m.name).join(", ")} (${topo})`,
@@ -927,10 +930,19 @@ export class MqttBridge {
    *  early used to leave every entity "available" after a stop until the next start. */
   async stop(): Promise<void> {
     this.stopped = true;
-    for (const ring of this.rings.values()) clearTimeout(ring.backstop);
-    this.rings.clear(); // the sensors read unavailable with the rest, and off at the next start
+    // The rings still going end with the add-on: their sensors are published off, as the broker
+    // keeps their state (retained). Left ON, a sensor would read "ringing" again at the next start,
+    // from the "online" until that start publishes it off.
+    const ringing = new Set<string>();
+    for (const ring of this.rings.values()) {
+      clearTimeout(ring.backstop);
+      for (const b of ring.bells) ringing.add(b.ringingUid);
+    }
+    this.rings.clear();
     if (!this.client) return;
     try {
+      // Sent ahead of the "offline" below, whose ack the stop waits for: the broker has them by then.
+      for (const uid of ringing) this.client.publish(`urmet/callme/${uid}/state`, "OFF", { retain: true });
       await this.client.publishAsync(this.availTopic, "offline", {
         retain: true,
         qos: 1,

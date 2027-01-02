@@ -1017,13 +1017,45 @@ test("a ring whose end never comes stops reading ringing after RING_MAX_MS", asy
   assert.equal(state(), "OFF");
 });
 
-test("after stop a ring's end publishes nothing, and no backstop is left", async (t) => {
+test("a ring turns its doorbell's ringing sensor on before it fires the doorbell's event", async () => {
+  // Home Assistant checks the conditions of an automation the event triggers before it reads the
+  // next message: a "ringing is on" condition must find it on.
   const fake = new FakeMqtt();
   const { b } = bridge(fake);
-  await b.start([], [], [{ placeId: "dev-1", name: "Casa", station: "st" }]);
+  await b.start(doors, [], [{ placeId: "dev-1", name: "Casa", station: "st" }]);
+  const sent = (from: number) => fake.published.slice(from).map((p) => [p.topic, p.payload === "ON" || p.payload === "OFF" ? p.payload : "ring"]);
+  let from = fake.published.length;
+  b.ringDoorbell({ placeId: "dev-1", from: "<sip:st@sip.urmet.com>", caller: "Casa", callId: "c1" });
+  assert.deepEqual(sent(from), [
+    [ringingState("urmet_dev_1_2voice"), "ON"],
+    ["urmet/callme/urmet_dev_1_2voice_doorbell/event", "ring"],
+  ]);
+  // A ring that matches no entrance: every doorbell of the place is on before any of them fires.
+  from = fake.published.length;
+  b.ringDoorbell({ placeId: "dev-1", from: "<sip:9.9@sip.urmet.com>", caller: "?", callId: "c2" });
+  const payloads = sent(from).map(([, p]) => p);
+  assert.deepEqual([payloads.filter((p) => p === "ON").length, payloads.filter((p) => p === "ring").length], [3, 3]);
+  assert.ok(payloads.lastIndexOf("ON") < payloads.indexOf("ring"), JSON.stringify(payloads));
+});
+
+test("stop turns off the sensors of the rings still going, then a ring's end publishes nothing, and no backstop is left", async (t) => {
+  const fake = new FakeMqtt();
+  const { b } = bridge(fake);
+  await b.start(doors, [], [{ placeId: "dev-1", name: "Casa", station: "st" }]);
   t.mock.timers.enable({ apis: ["setTimeout"] });
   b.ringDoorbell({ placeId: "dev-1", from: "<sip:st@sip.urmet.com>", caller: "Casa", callId: "c1" });
+  b.ringDoorbell({ placeId: "dev-1", from: "<sip:st@sip.urmet.com>", caller: "Casa", callId: "c2" });
+  const at = fake.published.length;
   await b.stop();
+  // OFF once for the sensor the two rings keep on, ahead of the "offline"; the ones not ringing are
+  // not touched. The broker keeps OFF, so the next start does not read "ringing" from the "online".
+  assert.deepEqual(
+    fake.published.slice(at).map((p) => [p.topic, p.payload, p.retain]),
+    [
+      [ringingState("urmet_dev_1_2voice"), "OFF", true],
+      ["urmet/callme/availability", "offline", true],
+    ],
+  );
   const from = fake.published.length;
   b.ringEnded({ placeId: "dev-1", callId: "c1", how: "connection closed" });
   t.mock.timers.tick(RING_MAX_MS);
