@@ -25,7 +25,8 @@ one as a Home Assistant entity over MQTT.
   light), each becomes a `button` entity too, on intercoms new enough to have them.
 - **Doorbell events.** Each panel gets a `device_class: doorbell` **event** entity that fires when
   the panel rings (a 2Voice station has one for all its panels), so automations can react (notify,
-  turn on a camera, run a scene). Requires the indoor monitor set to "remote" (see the add-on docs).
+  turn on a camera, run a scene), and a "… ringing" sensor that is on until the ring is over
+  (answered somewhere, or given up). Requires the indoor monitor set to "remote" (see the add-on docs).
   Notification only - the add-on never answers.
 - **Entrance camera streaming (optional).** Live video and audio from the cameras into Home
   Assistant, viewed with the WebRTC Camera card, with a "hang up" button per camera place. Off by

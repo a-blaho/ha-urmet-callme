@@ -3,7 +3,7 @@
 // listeners, stationDiscovery.ts for the phase-B place the cloud does not list). index.ts talks to
 // this one object; the modules behind it never see each other.
 import { Cloud, InstanceAccount } from "./cloud.js";
-import { DoorbellListeners, DoorbellRing } from "./doorbell.js";
+import { DoorbellListeners, DoorbellRing, DoorbellRingEnd } from "./doorbell.js";
 import { Activation, AvailableDevice, DeviceCallOpts, Door, IpercomGateway, PlaceAnswer } from "./ipercom.js";
 import { keepAccountOutOfLogs, logger } from "./logger.js";
 import { Place } from "./place.js";
@@ -198,12 +198,15 @@ export class CallMe {
    *  listeners (DoorbellListeners); the synthesized phase-B place rings on the instance account itself
    *  and is tapped there. Only fires when the monitor is set to "remote" - that's when the panel
    *  forwards the call. We ring but never answer (no media) and never decline, so the phone is
-   *  undisturbed. */
-  async startDoorbell(onRing: (r: DoorbellRing) => void): Promise<void> {
+   *  undisturbed. `onRingEnd` fires when a ring's call is over. */
+  async startDoorbell(
+    onRing: (r: DoorbellRing) => void,
+    onRingEnd: (e: DoorbellRingEnd) => void = () => {},
+  ): Promise<void> {
     const synthesized = this.places.filter((p) => p.synthesized);
-    if (synthesized.length) this.stations.listenRing(this.sip, onRing);
+    if (synthesized.length) this.stations.listenRing(this.sip, onRing, onRingEnd);
     this.doorbell = new DoorbellListeners(this.realm, this.newSipClient);
-    await this.doorbell.start(this.places.filter((p) => !p.synthesized), onRing);
+    await this.doorbell.start(this.places.filter((p) => !p.synthesized), onRing, onRingEnd);
   }
 
   /** Keepalive / re-register the doorbell listeners; call from the maintenance loop. */

@@ -12,7 +12,7 @@
 // names one only while none is known, and only a caller whose account is a MAC, as a device's is.
 // The census leaves out the add-on's own station helper, which registers this account too.
 import { InstanceAccount, PlaceData } from "./cloud.js";
-import { DoorbellRing } from "./doorbell.js";
+import { DoorbellRing, DoorbellRingEnd } from "./doorbell.js";
 import { keepAccountOutOfLogs, logger } from "./logger.js";
 import { macHeaderOf, Place } from "./place.js";
 import { buildBody } from "./query.js";
@@ -34,7 +34,10 @@ export function macUserOfInstance(instanceId: string): string {
 }
 
 /** What the discovery needs of the instance account's SIP client (sipClient.ts SipClient). */
-export type StationSip = Pick<SipClient, "onIntroduction" | "onInvite" | "onBindings" | "sendCallme" | "bindings">;
+export type StationSip = Pick<
+  SipClient,
+  "onIntroduction" | "onInvite" | "onCallEnd" | "onBindings" | "sendCallme" | "bindings"
+>;
 
 export class StationDiscovery {
   /** The synthesized place, once built. */
@@ -43,6 +46,7 @@ export class StationDiscovery {
    *  The 2Voice helper needs that URI at spawn time. */
   onStationLearned?: (place: Place) => void;
   private onRing?: (r: DoorbellRing) => void;
+  private onRingEnd?: (e: DoorbellRingEnd) => void;
   private introResolve?: () => void; // resolves the in-flight introduce() wait on the first response
 
   /** `store`: where a learned station is kept for the next start (station.ts). */
@@ -105,6 +109,15 @@ export class StationDiscovery {
     };
     sip.onBindings = (bindings) => bindings.forEach((b) => this.deviceOf(b, place));
     const onRing = this.onRing;
+    const onRingEnd = this.onRingEnd;
+    if (onRingEnd)
+      sip.onCallEnd = ({ callId, how }) => {
+        try {
+          onRingEnd({ placeId: place.id, callId, how });
+        } catch (e) {
+          log.error(`doorbell handler error: ${(e as Error).message}`);
+        }
+      };
     if (onRing)
       sip.onInvite = ({ headers, callId }) => {
         const from = headers["from"] || "";
@@ -121,7 +134,7 @@ export class StationDiscovery {
         // known, and only a caller whose account is a MAC, as a device's is. It never replaces one.
         if (!place.outgoingUser && macHeaderOf(user)) this.setStation(place, user, "ring");
         try {
-          onRing({ placeId: place.id, from, caller, callerId: subj.id, callerType: subj.type });
+          onRing({ placeId: place.id, from, caller, callerId: subj.id, callerType: subj.type, callId });
         } catch (e) {
           log.error(`doorbell handler error: ${(e as Error).message}`);
         }
@@ -131,9 +144,11 @@ export class StationDiscovery {
   /** Route rings arriving on the INSTANCE account to the doorbell handler. This place IS the
    *  instance account, which the main client already registers: registering it a second time on its
    *  own connection would REPLACE that binding rather than add one (the +sip.instance id is derived
-   *  from the username), so the existing client is tapped instead (attach). */
-  listenRing(sip: StationSip, onRing: (r: DoorbellRing) => void): void {
+   *  from the username), so the existing client is tapped instead (attach). `onRingEnd`: a ring's
+   *  call is over. */
+  listenRing(sip: StationSip, onRing: (r: DoorbellRing) => void, onRingEnd?: (e: DoorbellRingEnd) => void): void {
     this.onRing = onRing;
+    this.onRingEnd = onRingEnd;
     this.attach(sip);
     if (this.place)
       log.info(`doorbell listening on the instance account ${this.place.incomingUser} (place ${this.place.id})`);

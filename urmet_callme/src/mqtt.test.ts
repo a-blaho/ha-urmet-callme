@@ -6,7 +6,7 @@ import type { Announcer, TalkTarget } from "./announce.js";
 import type { CallMe } from "./callme.js";
 import type { Activation, Door } from "./ipercom.js";
 import { optionsBroker } from "./config.js";
-import { activationName, EntityOptions, FailureLog, MqttBridge, MqttLike } from "./mqtt.js";
+import { activationName, EntityOptions, FailureLog, MqttBridge, MqttLike, RING_MAX_MS } from "./mqtt.js";
 import type { Broker } from "./supervisor.js";
 import type { TwoVoiceStation } from "./twoVoiceStation.js";
 
@@ -511,23 +511,34 @@ test("video off: hang up, next camera, camera announcements and microphones an e
   assert.ok(fake.published.slice(before).every((p) => p.payload === "" && p.retain));
 });
 
-test("doorbell off: no doorbell event is published, and the ones an earlier run left are removed", async () => {
+test("doorbell off: no doorbell event or ringing sensor is published, and the ones an earlier run left are removed", async () => {
   const fake = new FakeMqtt();
   const { b } = bridge(fake, undefined, { ...ALL_ON, doorbell: false });
   await b.start(doors, [], [{ placeId: "dev-1", name: "Casa", station: "st" }]);
   assert.ok(fake.config("button", "urmet_dev_1_7_door"), "the doors are there as ever");
   assert.ok(!fake.published.some((p) => p.payload && p.topic.startsWith("homeassistant/event/")));
-  assert.deepEqual(asked(fake), ["homeassistant/event/+/config"]);
+  assert.ok(!fake.published.some((p) => p.payload && p.topic.startsWith("homeassistant/binary_sensor/")));
+  assert.ok(!fake.published.some((p) => p.topic.endsWith("_ringing/state")), "nor their state");
+  assert.deepEqual(asked(fake), ["homeassistant/binary_sensor/+/config", "homeassistant/event/+/config"]);
   const before = fake.published.length;
   fake.message(cfgOf("event", "urmet_dev_1_7_doorbell"), "{}", true);
   fake.message(cfgOf("event", "urmet_dev_1_2voice_doorbell"), "{}", true);
   fake.message(cfgOf("event", "urmet_other_7_doorbell"), "{}", true);
   fake.message(cfgOf("event", "some_other_doorbell"), "{}", true);
+  fake.message(cfgOf("binary_sensor", "urmet_dev_1_7_ringing"), "{}", true);
+  fake.message(cfgOf("binary_sensor", "urmet_dev_1_2voice_ringing"), "{}", true);
+  fake.message(cfgOf("binary_sensor", "urmet_other_7_ringing"), "{}", true);
+  fake.message(cfgOf("binary_sensor", "zigbee_plug_ringing"), "{}", true);
+  fake.message(cfgOf("binary_sensor", "urmet_dev_1_7_doorbell"), "{}", true); // the doorbell of old builds: cleared at every start
   assert.deepEqual(
     fake.published.slice(before).map((p) => [p.topic, p.payload, p.retain]),
     [
       [cfgOf("event", "urmet_dev_1_7_doorbell"), "", true],
       [cfgOf("event", "urmet_dev_1_2voice_doorbell"), "", true],
+      [cfgOf("binary_sensor", "urmet_dev_1_7_ringing"), "", true],
+      ["urmet/callme/urmet_dev_1_7_ringing/state", "", true],
+      [cfgOf("binary_sensor", "urmet_dev_1_2voice_ringing"), "", true],
+      ["urmet/callme/urmet_dev_1_2voice_ringing/state", "", true],
     ],
   );
 });
@@ -590,6 +601,8 @@ test("whatever the options, nothing a run publishes is removed in that run", asy
       label,
     );
     assert.equal(has("_doorbell"), entities.doorbell, label);
+    assert.equal(has("_ringing"), entities.doorbell, label);
+    assert.equal(has("urmet_p2_2voice_ringing") && has("urmet_dev_1_7_ringing"), entities.doorbell, label);
     assert.equal(has("_hangup"), entities.video, label);
     assert.equal(has("_next_camera"), entities.video, label);
     assert.equal(has("_1_2__announce"), entities.video, label);
@@ -766,7 +779,11 @@ test("every entity that takes commands has its place's availability, whatever it
   }
   for (const c of configs.filter((c) => !c.command_topic))
     assert.deepEqual([c.availability_topic, c.availability], ["urmet/callme/availability", undefined], String(c.unique_id));
-  assert.equal(configs.length - commandable.length, 3, "the doorbells: two entrances and the 2Voice place");
+  assert.equal(
+    configs.length - commandable.length,
+    6,
+    "the doorbells and their ringing sensors: two entrances and the 2Voice place",
+  );
   assert.deepEqual([fake.held(PLACE_1), fake.held("urmet/callme/place/p2/availability")], ["online", "online"]);
 });
 
@@ -912,6 +929,106 @@ test("ringDoorbell adds the Subject's caller id and type when the ring carries t
   assert.equal(ev.caller_type, "callingstation_caller");
   b.ringDoorbell({ placeId: "dev-1", from: '"Casa" <sip:st@sip.urmet.com>', caller: "Casa" });
   assert.ok(!("caller_id" in ring()[1]), "no Subject, no extra attributes");
+});
+
+/** A "… ringing" sensor's state topic. */
+const ringingState = (uid: string) => `urmet/callme/${uid}_ringing/state`;
+
+test("each doorbell has a ringing sensor beside it that only reports, and a start has it off", async () => {
+  const fake = new FakeMqtt();
+  const { b } = bridge(fake);
+  // What an earlier run left: a ring that was going when it stopped.
+  fake.publish(ringingState("urmet_dev_1_7"), "ON", { retain: true });
+  await b.start(doors, [], [{ placeId: "dev-1", name: "Casa", station: "st" }]);
+  const s = fake.config("binary_sensor", "urmet_dev_1_7_ringing")!;
+  assert.equal(s.name, "Main entrance ringing");
+  assert.equal(s.state_topic, ringingState("urmet_dev_1_7"));
+  assert.deepEqual([s.payload_on, s.payload_off], ["ON", "OFF"]);
+  assert.equal(s.command_topic, undefined);
+  assert.equal(s.availability_topic, "urmet/callme/availability", "the add-on's availability alone, like the doorbell's");
+  assert.equal(s.availability, undefined);
+  assert.deepEqual(s.device, fake.config("event", "urmet_dev_1_7_doorbell")!.device, "the doorbell's device");
+  assert.equal(fake.config("binary_sensor", "urmet_dev_1_2voice_ringing")!.name, "Casa ringing");
+  for (const uid of ["urmet_dev_1_7", "urmet_dev_1_8", "urmet_dev_1_2voice"]) assert.equal(fake.held(ringingState(uid)), "OFF", uid);
+});
+
+test("a ringing sensor is on from its doorbell's ring until that ring's call is over", async () => {
+  const fake = new FakeMqtt();
+  const { b } = bridge(fake);
+  await b.start(doors, [], [{ placeId: "dev-1", name: "Casa", station: "st" }]);
+  const held = () => ["urmet_dev_1_7", "urmet_dev_1_8", "urmet_dev_1_2voice"].map((u) => fake.held(ringingState(u)));
+  const casa = (callId?: string) =>
+    b.ringDoorbell({ placeId: "dev-1", from: '"Casa" <sip:st@sip.urmet.com>', caller: "Casa", callerId: "mcs", callId });
+
+  casa("c1");
+  assert.deepEqual(held(), ["OFF", "OFF", "ON"], "the doorbell the ring fired");
+  // The end of another call, or of the same call at another place, is not this ring's.
+  b.ringEnded({ placeId: "dev-1", callId: "c9", how: "canceled" });
+  b.ringEnded({ placeId: "dev-2", callId: "c1", how: "canceled" });
+  assert.deepEqual(held(), ["OFF", "OFF", "ON"]);
+  b.ringEnded({ placeId: "dev-1", callId: "c1", how: "canceled" });
+  assert.deepEqual(held(), ["OFF", "OFF", "OFF"]);
+  // Its end again changes nothing, and says nothing.
+  const from = fake.published.length;
+  b.ringEnded({ placeId: "dev-1", callId: "c1", how: "canceled" });
+  assert.deepEqual(fake.published.slice(from), []);
+
+  // Two rings at once: on until both are over.
+  casa("c2");
+  casa("c3");
+  b.ringEnded({ placeId: "dev-1", callId: "c2", how: "connection closed" });
+  assert.deepEqual(held(), ["OFF", "OFF", "ON"], "the other ring is still going");
+  b.ringEnded({ placeId: "dev-1", callId: "c3", how: "canceled" });
+  assert.deepEqual(held(), ["OFF", "OFF", "OFF"]);
+
+  // A ring that matches no entrance fires every doorbell of the place, and they ring together.
+  b.ringDoorbell({ placeId: "dev-1", from: "<sip:9.9@sip.urmet.com>", caller: "?", callId: "c4" });
+  assert.deepEqual(held(), ["ON", "ON", "ON"]);
+  b.ringEnded({ placeId: "dev-1", callId: "c4", how: "ended" });
+  assert.deepEqual(held(), ["OFF", "OFF", "OFF"]);
+
+  // A ring without its call cannot be told over: the event fires, the sensors stay as they are.
+  const events = fake.published.filter((p) => p.topic.endsWith("/event") && p.payload).length;
+  casa(undefined);
+  assert.equal(fake.published.filter((p) => p.topic.endsWith("/event") && p.payload).length, events + 1);
+  assert.deepEqual(held(), ["OFF", "OFF", "OFF"]);
+});
+
+test("a ring whose end never comes stops reading ringing after RING_MAX_MS", async (t) => {
+  const fake = new FakeMqtt();
+  const { b } = bridge(fake);
+  await b.start([], [], [{ placeId: "dev-1", name: "Casa", station: "st" }]);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const state = () => fake.held(ringingState("urmet_dev_1_2voice"));
+  b.ringDoorbell({ placeId: "dev-1", from: "<sip:st@sip.urmet.com>", caller: "Casa", callId: "c1" });
+  t.mock.timers.tick(RING_MAX_MS - 1);
+  assert.equal(state(), "ON");
+  t.mock.timers.tick(1);
+  assert.equal(state(), "OFF");
+  // The same call ringing again is one ring, with one backstop, from its last ring.
+  b.ringDoorbell({ placeId: "dev-1", from: "<sip:st@sip.urmet.com>", caller: "Casa", callId: "c2" });
+  t.mock.timers.tick(10_000);
+  b.ringDoorbell({ placeId: "dev-1", from: "<sip:st@sip.urmet.com>", caller: "Casa", callId: "c2" });
+  t.mock.timers.tick(RING_MAX_MS - 10_000);
+  assert.equal(state(), "ON", "the first ring's backstop is gone");
+  t.mock.timers.tick(10_000 - 1);
+  assert.equal(state(), "ON");
+  t.mock.timers.tick(1);
+  assert.equal(state(), "OFF");
+});
+
+test("after stop a ring's end publishes nothing, and no backstop is left", async (t) => {
+  const fake = new FakeMqtt();
+  const { b } = bridge(fake);
+  await b.start([], [], [{ placeId: "dev-1", name: "Casa", station: "st" }]);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  b.ringDoorbell({ placeId: "dev-1", from: "<sip:st@sip.urmet.com>", caller: "Casa", callId: "c1" });
+  await b.stop();
+  const from = fake.published.length;
+  b.ringEnded({ placeId: "dev-1", callId: "c1", how: "connection closed" });
+  t.mock.timers.tick(RING_MAX_MS);
+  assert.deepEqual(fake.published.slice(from), []);
+  assert.equal(fake.held("urmet/callme/availability"), "offline", "the sensor reads unavailable with the rest");
 });
 
 test("stop publishes a retained offline before disconnecting", async () => {

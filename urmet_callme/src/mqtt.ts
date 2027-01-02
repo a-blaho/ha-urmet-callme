@@ -4,6 +4,9 @@
 //           plus per place "ready" (2Voice pre-warm), "hang up" and "next camera" when video is on,
 //           and one per activation a place lists (the app's activations: a staircase light...)
 //   event   one doorbell per entrance/panel (device_class doorbell), firing `ring`
+//   binary_sensor  one "… ringing" beside each doorbell: on from its ring until that ring's call is
+//           over (answered somewhere, given up by the panel), so an automation can tell a ring that
+//           is still going from one that has ended
 //   notify  announcements: one per 2Voice place, and one per Ipercom camera when video is on
 //   switch  two-way audio: one "microphone" per camera, whether the panel hears a viewer's microphone
 //           (the app's microphone button: on only during a camera call, off again when it ends)
@@ -13,7 +16,7 @@
 import mqtt, { IClientOptions, MqttClient } from "mqtt";
 import { Announcer, type TalkTarget } from "./announce.js";
 import { CallMe } from "./callme.js";
-import { DoorbellRing } from "./doorbell.js";
+import { DoorbellRing, DoorbellRingEnd } from "./doorbell.js";
 import { Activation, Door } from "./ipercom.js";
 import { logger } from "./logger.js";
 import { uriUser } from "./sipClient.js";
@@ -31,7 +34,14 @@ interface Doorbell {
   placeId: string;
   topologyCanon: string; // canonicalized topological code for ring matching
   name: string;
+  ringingUid: string; // its "… ringing" binary_sensor
 }
+
+/** How long a ring keeps its "… ringing" sensor on at most, should its end never reach the add-on
+ *  (no CANCEL while the connection it came on stays up). The ring is over well before: Urmet's cloud
+ *  cancels one that nobody answers after about a minute (59 s the longest seen, on a 2Voice
+ *  station). */
+export const RING_MAX_MS = 120_000;
 
 // A 2Voice place's doorbell descriptor. 2Voice has no residentDoors, so the ring can't be keyed by a
 // door's topological code; the panel INVITE's From carries the calling-station (OUT) username, so we
@@ -92,7 +102,7 @@ export function activationName(a: Pick<Activation, "id" | "name">): string {
   if (a.name === DEFAULT_ACTIVATION) return "Staircase light";
   return a.name.trim() || `Activation ${a.id}`;
 }
-type Component = "button" | "event" | "notify" | "switch";
+type Component = "binary_sensor" | "button" | "event" | "notify" | "switch";
 
 /** The add-on options that decide whether some entities exist at all (default: all on). */
 export interface EntityOptions {
@@ -120,6 +130,13 @@ const OPTIONAL_KINDS = {
     is: (uid) => uid.endsWith("_doorbell"),
     off: (o) => !o.doorbell,
     why: "the doorbell option is off",
+  },
+  ringing: {
+    component: "binary_sensor",
+    is: (uid) => uid.endsWith("_ringing"),
+    off: (o) => !o.doorbell,
+    why: "the doorbell option is off",
+    retained: (uid) => [`urmet/callme/${uid}/state`],
   },
   cameraButton: {
     component: "button",
@@ -190,6 +207,8 @@ export class MqttBridge {
   private failure = new FailureLog();
   private handlers = new Map<string, CommandHandler>(); // command_topic -> what a message there does
   private doorbells: Doorbell[] = [];
+  // The rings still going, by ringKey: the doorbells each fired on, and its RING_MAX_MS backstop.
+  private rings = new Map<string, { bells: Doorbell[]; backstop: NodeJS.Timeout }>();
   private micStates: (() => void)[] = []; // per microphone switch: publish its state
   private ruledOut: Set<OptionalKindName>; // the kinds the options switch off
   // The places some entity starts something at, and what was last said of each (reportPlace).
@@ -765,13 +784,76 @@ export class MqttBridge {
   private publishDoorbell(uid: string, placeId: string, what: string, topology: string) {
     if (this.isOff("doorbell")) return;
     const name = `${what} doorbell`;
-    this.doorbells.push({ uid, placeId, topologyCanon: canonTopo(topology), name });
+    // Its "… ringing" sensor: the doorbell's id with `_ringing` for `_doorbell`, which no other
+    // binary_sensor's ends in (OPTIONAL_KINDS.ringing).
+    const ringingUid = uid.replace(/_doorbell$/, "_ringing");
+    this.doorbells.push({ uid, placeId, topologyCanon: canonTopo(topology), name, ringingUid });
     this.publishEntity("event", uid, placeId, {
       name,
       state_topic: `urmet/callme/${uid}/event`,
       event_types: ["ring"],
       device_class: "doorbell",
     });
+    this.publishEntity("binary_sensor", ringingUid, placeId, {
+      name: `${what} ringing`,
+      state_topic: `urmet/callme/${ringingUid}/state`,
+      payload_on: "ON",
+      payload_off: "OFF",
+      icon: "mdi:bell-ring",
+    });
+    this.publishRinging(ringingUid);
+  }
+
+  /** A ring's key: its place and its call (the same call can ring two accounts). */
+  private static ringKey(placeId: string, callId: string): string {
+    return `${placeId}\n${callId}`;
+  }
+
+  /** Publish a "… ringing" sensor's state: on while a ring that fired its doorbell is still going.
+   *  Retained, so Home Assistant has it after its own restart; a start has no ring going, so the
+   *  add-on's first publish of it is off, whatever an earlier run left. */
+  private publishRinging(ringingUid: string) {
+    if (this.stopped) return;
+    const on = [...this.rings.values()].some((r) => r.bells.some((b) => b.ringingUid === ringingUid));
+    this.client.publish(`urmet/callme/${ringingUid}/state`, on ? "ON" : "OFF", { retain: true });
+  }
+
+  /** The doorbells a ring fired on read "ringing" until its call is over (ringEnded), and at most
+   *  RING_MAX_MS, should that end never come. */
+  private startRinging(placeId: string, callId: string, bells: Doorbell[]) {
+    const key = MqttBridge.ringKey(placeId, callId);
+    this.endRinging(key); // the same call again: one ring
+    const backstop = setTimeout(() => {
+      const ended = this.endRinging(key);
+      if (ended.length)
+        log.warn(
+          `doorbell ring: no end of its call came in ${RING_MAX_MS / 1000} s; ` +
+            `${ended.map((b) => b.name).join(", ")} no longer ringing`,
+        );
+    }, RING_MAX_MS);
+    backstop.unref?.(); // a ring going does not keep the process alive
+    this.rings.set(key, { bells, backstop });
+    for (const b of bells) this.publishRinging(b.ringingUid);
+  }
+
+  /** A ring is over: the doorbells it fired on no longer read "ringing" (unless another ring that
+   *  fired them is still going). Returns them, none when the ring was not known. */
+  private endRinging(key: string): Doorbell[] {
+    const ring = this.rings.get(key);
+    if (!ring) return [];
+    clearTimeout(ring.backstop);
+    this.rings.delete(key);
+    for (const b of ring.bells) this.publishRinging(b.ringingUid);
+    return ring.bells;
+  }
+
+  /** A ring's call is over (doorbell.ts): answered somewhere, given up by the panel, or lost with
+   *  the connection it came on. A call that rang no doorbell here is ignored. */
+  ringEnded(end: DoorbellRingEnd) {
+    if (!this.client) return;
+    const ended = this.endRinging(MqttBridge.ringKey(end.placeId, end.callId));
+    if (ended.length)
+      log.info(`doorbell ring over (call ${end.how}): ${ended.map((b) => b.name).join(", ")}`);
   }
 
   /** One doorbell `event` entity (device_class doorbell) PER door/panel, keyed by
@@ -821,6 +903,8 @@ export class MqttBridge {
     });
     for (const t of targets)
       this.client.publish(`urmet/callme/${t.uid}/event`, payload);
+    // Without its call the ring's end could not be told: its doorbells' "… ringing" stay as they are.
+    if (ring.callId && targets.length) this.startRinging(ring.placeId, ring.callId, targets);
     if (matched.length)
       log.info(
         `doorbell ring: ${matched.map((m) => m.name).join(", ")} (${topo})`,
@@ -843,6 +927,8 @@ export class MqttBridge {
    *  early used to leave every entity "available" after a stop until the next start. */
   async stop(): Promise<void> {
     this.stopped = true;
+    for (const ring of this.rings.values()) clearTimeout(ring.backstop);
+    this.rings.clear(); // the sensors read unavailable with the rest, and off at the next start
     if (!this.client) return;
     try {
       await this.client.publishAsync(this.availTopic, "offline", {

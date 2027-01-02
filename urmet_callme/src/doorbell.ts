@@ -5,7 +5,7 @@
 // handled by StationDiscovery, not here.
 import { logger } from "./logger.js";
 import { Place } from "./place.js";
-import { callerName, SipClient, subjectCaller } from "./sipClient.js";
+import { callerName, SipClient, subjectCaller, type CallEnd } from "./sipClient.js";
 
 const log = logger("doorbell");
 
@@ -18,18 +18,29 @@ export interface DoorbellRing {
   // header is.
   callerId?: string;
   callerType?: string;
+  // The ring's SIP call: its end (DoorbellRingEnd) names the same one.
+  callId?: string;
+}
+
+/** A ring is over: its call was canceled (the panel gave up, or the call was answered, on another
+ *  device or by the add-on) or ended, or the connection it came on closed. */
+export interface DoorbellRingEnd {
+  placeId: string;
+  callId: string;
+  how: CallEnd;
 }
 
 /** What a listener needs of its SIP client (sipClient.ts SipClient). */
 export type DoorbellSip = Pick<
   SipClient,
-  "onInvite" | "connect" | "register" | "close" | "alive" | "keepalive" | "dueForReregister"
+  "onInvite" | "onCallEnd" | "connect" | "register" | "close" | "alive" | "keepalive" | "dueForReregister"
 >;
 
 export class DoorbellListeners {
   // user/pw: the credentials the client was built with, to notice a change on a live connection.
   private clients: { sip: DoorbellSip; place: Place; user: string; pw: string }[] = [];
   private onRing: (r: DoorbellRing) => void = () => {};
+  private onRingEnd: (e: DoorbellRingEnd) => void = () => {};
 
   /** `newClient`: a SIP client for an account, not yet connected. The session hands in the one it
    *  makes its own with; a test, a stand-in. */
@@ -51,7 +62,14 @@ export class DoorbellListeners {
         `DOORBELL RING on place ${place.id}: ${caller}${subj.id ? ` [${subj.type ?? "?"} ${subj.id}]` : ""} (call ${callId})`,
       );
       try {
-        this.onRing({ placeId: place.id, from, caller, callerId: subj.id, callerType: subj.type });
+        this.onRing({ placeId: place.id, from, caller, callerId: subj.id, callerType: subj.type, callId });
+      } catch (e) {
+        log.error(`doorbell handler error: ${(e as Error).message}`);
+      }
+    };
+    sip.onCallEnd = ({ callId, how }) => {
+      try {
+        this.onRingEnd({ placeId: place.id, callId, how });
       } catch (e) {
         log.error(`doorbell handler error: ${(e as Error).message}`);
       }
@@ -60,10 +78,16 @@ export class DoorbellListeners {
   }
 
   /** Register the channel account of each given place on its own connection and fire `onRing` when
-   *  the entrance panel calls it. A listener whose first connect/REGISTER fails is recorded anyway and
-   *  retried by maintain() instead of being lost until the next add-on restart. */
-  async start(places: Place[], onRing: (r: DoorbellRing) => void): Promise<void> {
+   *  the entrance panel calls it, and `onRingEnd` when that call is over. A listener whose first
+   *  connect/REGISTER fails is recorded anyway and retried by maintain() instead of being lost until
+   *  the next add-on restart. */
+  async start(
+    places: Place[],
+    onRing: (r: DoorbellRing) => void,
+    onRingEnd: (e: DoorbellRingEnd) => void = () => {},
+  ): Promise<void> {
     this.onRing = onRing;
+    this.onRingEnd = onRingEnd;
     for (const place of places) {
       if (!place.incomingUser || !place.incomingPw) {
         log.warn(`place ${place.id} has no channel account; doorbell unavailable`);

@@ -41,6 +41,9 @@ export const MAX_BODY = 1 << 20;
 /** The calls ringing here that are remembered for their CANCEL's 487; beyond it the oldest is
  *  forgotten. Anybody can call an account, and a call the server never ends would stay. */
 export const MAX_INVITES = 32;
+/** How an inbound call came to its end here (onCallEnd): its CANCEL, a BYE, or the close of the
+ *  connection it came on. */
+export type CallEnd = "canceled" | "ended" | "connection closed";
 /** The compact forms of header names (RFC 3261 7.3.3), read as the full names. A Map: a plain
  *  object would hand a header called `constructor` its prototype's function. */
 const COMPACT = new Map(
@@ -233,9 +236,10 @@ export class SipClient {
   private cseqCounter = 1;
   private pendingResp = new Map<string, (r: SipResponse) => void>();
   private pendingMsg = new Map<number, (o: any) => void>();
+  // The inbound calls ringing here, by Call-ID, with the connection each came on (its end: onCallEnd).
   private invites = new Map<
     string,
-    { headers: Record<string, string>; toTag: string }
+    { headers: Record<string, string>; toTag: string; socket: SipSocket }
   >();
 
   /** Fires on every inbound INVITE. Used by the doorbell listener to surface a panel ring
@@ -245,6 +249,14 @@ export class SipClient {
     headers: Record<string, string>;
     callId: string;
   }) => void;
+
+  /** Fires when an inbound call is over here. We never answer one, so it ends by the caller's side:
+   *  a CANCEL (the cloud's, when the panel gives up, another device answers the call, or the add-on's
+   *  own helper does), a BYE, or the connection it came on closing, after which no CANCEL for it can
+   *  arrive. Used by the doorbell listener to tell that a ring is over. A CANCEL or BYE fires it
+   *  whether or not the INVITE is still remembered (MAX_INVITES), so a call may end that never rang
+   *  here: the handler matches the Call-ID. */
+  onCallEnd?: (info: { callId: string; how: CallEnd }) => void;
 
   /** Fires on an inbound `introduction_resp` MESSAGE. Phase-B call-forwarding devices (1083/58A
    *  family) answer an `introduction_req` (sent to the shared account) with their MAC and a human
@@ -306,6 +318,7 @@ export class SipClient {
       this.socket.on("close", () => {
         if (!this.closing)
           log.warn("socket closed unexpectedly (reconnect on next keepalive)");
+        this.dropCalls(socket);
       });
       this.socket.setTimeout(0);
       if (!settled)
@@ -550,7 +563,7 @@ export class SipClient {
       this.respondTo(headers, 100, "Trying");
       const toTag = rnd(10);
       this.respondTo(headers, 180, "Ringing", toTag); // ring, but never answer (no media stack)
-      this.invites.set(callId, { headers, toTag });
+      this.invites.set(callId, { headers, toTag, socket: this.socket });
       if (this.invites.size > MAX_INVITES) this.invites.delete(this.invites.keys().next().value!);
       if (this.onInvite) {
         // Expected inbound ring on a doorbell listener; the handler logs + routes it.
@@ -575,13 +588,35 @@ export class SipClient {
         this.invites.delete(callId);
       }
       log.info(`inbound call ${callId} canceled/ended`);
+      this.callEnded(callId, "canceled");
     } else if (method === "BYE") {
       this.respondTo(headers, 200, "OK");
       this.invites.delete(callId);
       log.info(`inbound call ${callId} ended (BYE)`);
+      this.callEnded(callId, "ended");
     } else if (method === "ACK")
       log.info(`inbound ACK for ${callId} - call established`);
     show();
+  }
+
+  /** An inbound call is over: whoever watches the calls (onCallEnd) is told. */
+  private callEnded(callId: string, how: CallEnd): void {
+    try {
+      this.onCallEnd?.({ callId, how });
+    } catch {
+      /* handler errors must not break SIP processing */
+    }
+  }
+
+  /** A connection closed: the calls that came on it can no longer be canceled to us, so they are
+   *  over here. Only that connection's: connect() may have made a new one meanwhile. */
+  private dropCalls(socket: SipSocket): void {
+    for (const [callId, inv] of [...this.invites]) {
+      if (inv.socket !== socket) continue;
+      this.invites.delete(callId);
+      log.info(`inbound call ${callId} over: its connection closed`);
+      this.callEnded(callId, "connection closed");
+    }
   }
 
   private respondTo(

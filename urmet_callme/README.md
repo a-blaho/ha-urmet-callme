@@ -50,7 +50,8 @@ family from the cloud and uses the right door-open path - no extra option to set
 - **Door / gate unlock** - auto-discovered `button` entities.
 - **Activations** - a staircase light and the other switches your intercom lists, where the official
   app shows them: a `button` each.
-- **Doorbell `event` entity** - fires on a panel ring (indoor monitor must be set to "remote").
+- **Doorbell `event` entity** - fires on a panel ring (indoor monitor must be set to "remote"), with a
+  "… ringing" sensor that is on until the ring is over.
 - **Video (opt-in `video: true`)** - live video + audio via the WebRTC Camera card (talk back with
   the experimental `two_way_audio` option), plus a
   "hang up" button per camera place to end the call from an automation or dashboard.

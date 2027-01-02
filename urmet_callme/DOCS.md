@@ -144,6 +144,21 @@ it.
 
 Each ring is recorded in the HA logbook; automations trigger on the event.
 
+**Is it still ringing?** Beside each doorbell there is a **"… ringing" `binary_sensor`**, on from the
+ring until the ring's call is over. The call is over when:
+
+- nobody answered, and the panel gave up (about a minute on the stations seen so far);
+- someone answered it: on another device (the indoor monitor, the CallMe app on a phone), or the
+  add-on itself (a door or gate press, or an announcement, during the ring);
+- the add-on's connection to Urmet closed, so that it can no longer tell;
+- and at the latest two minutes after the ring, should none of these reach the add-on.
+
+The intercom does not say which of these it was (the log has `doorbell ring over (call canceled)`
+for the first two). Check the sensor before acting on a ring that may be over: on a 2Voice place, the
+door button pressed during the ring opens the panel that rings, and pressed after it calls the first
+panel (see below). The sensor is off at every start of the add-on, and it goes with the doorbell
+when the `doorbell` option is off.
+
 **Important - this only works when your indoor monitor is set to "remote".** The panel forwards the
 ring to the CallMe account only in remote mode; in home mode it rings locally and nothing reaches
 the add-on (or the app). Set the monitor to remote for HA to receive doorbell rings.
@@ -178,7 +193,7 @@ the app's call screen does, so the tone goes to the panel that is calling.
 
 - Answering takes the call: the CallMe app on your phones stops ringing.
 - The press has to come during the ring. A later one places a new call, which starts on the first
-  panel.
+  panel. The place's "… ringing" sensor tells whether it still rings.
 - In an automation, press it about a second after the event. A press that comes before the add-on
   holds the ring places a call of its own, which a ringing station refuses, and the press fails.
 - A call that was up before the bell rang (an open camera, "… ready") takes the press instead, and
@@ -635,7 +650,7 @@ The Configuration page shows the everyday options. The rest are optional, with s
 on **Show unused optional configuration options** to set one.
 
 Options take effect when the add-on is restarted. An entity that belongs to an option exists only
-while the option is on: the doorbell events (`doorbell`), the "… hang up" and "… next camera" buttons
+while the option is on: the doorbell events and their "… ringing" sensors (`doorbell`), the "… hang up" and "… next camera" buttons
 and the Ipercom cameras' "… announce" entities (`video`), the "… microphone" switches
 (`two_way_audio` with `video`). With the option off the add-on removes them from Home Assistant at
 its next start, so none is left that does nothing, and publishes them again when it is back on
@@ -644,7 +659,7 @@ its next start, so none is left that does nothing, and publishes them again when
 | Option                                         | Notes                                                                                                                                          |
 | ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | `email`, `password`                            | Your Urmet CallMe app login                                                                                                                    |
-| `doorbell`                                     | Expose a doorbell `event` entity per panel (default `true`; requires monitor set to "remote"). `false` removes the entities                    |
+| `doorbell`                                     | Expose a doorbell `event` entity and a "… ringing" `binary_sensor` per panel (default `true`; requires monitor set to "remote"). `false` removes the entities |
 | `video`                                        | Stream entrance cameras via embedded liblinphone + go2rtc (default `false`)                                                                    |
 | `video_2voice_audio`                           | 2Voice: open the station's sound on every camera call, for the entrance sound; "next camera" then re-dials (default `false`)                   |
 | `two_way_audio`                                | With `video`: talk to the visitor from a camera card with a microphone, while the camera's "… microphone" switch is on; it is off at the start of every call (default `false`) |
