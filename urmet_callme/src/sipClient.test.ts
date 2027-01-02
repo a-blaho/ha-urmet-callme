@@ -426,6 +426,51 @@ test("an inbound INVITE rings (100 + 180), fires onInvite, and is released 487 o
   assert.match(after[1], /CSeq: 1 INVITE/);
 });
 
+test("an inbound call's end is told: its CANCEL, a BYE, or the close of the connection it came on, and only that one's", async () => {
+  const socks: FakeSocket[] = [];
+  const sip = new SipClient("sip.urmet.com", 5061, "chan", "pw", "sip.urmet.com", "tls", (_h, _p, onConnect) => {
+    const s = new FakeSocket();
+    socks.push(s);
+    setImmediate(onConnect);
+    return s;
+  });
+  await sip.connect();
+  const ends: string[] = [];
+  sip.onInvite = () => {};
+  sip.onCallEnd = ({ callId, how }) => void ends.push(`${callId} ${how}`);
+  const [first] = socks;
+  first.request("INVITE", "c1");
+  first.request("CANCEL", "c1");
+  first.request("INVITE", "c2");
+  first.request("BYE", "c2");
+  first.request("CANCEL", "c0"); // a call no longer remembered (MAX_INVITES) still ends: the handler matches
+  first.request("INVITE", "c3");
+  first.request("INVITE", "c4");
+  assert.deepEqual(ends, ["c1 canceled", "c2 ended", "c0 canceled"]);
+  // A new connection while the old one is still being torn down: the old one's close ends its own
+  // calls, not the new one's.
+  await sip.connect();
+  socks[1].request("INVITE", "c5");
+  first.destroy();
+  assert.deepEqual(ends.slice(3), ["c3 connection closed", "c4 connection closed"]);
+  sip.close();
+  assert.deepEqual(ends.slice(5), ["c5 connection closed"]);
+  assert.equal(ends.length, 6, "each call ended once");
+});
+
+test("an onCallEnd that throws does not break the SIP processing", async () => {
+  const { sock, sip } = await connected();
+  sip.onCallEnd = () => {
+    throw new Error("the broker is away");
+  };
+  sock.request("INVITE", "c1");
+  sock.request("CANCEL", "c1");
+  const sent = sock.written.filter((w) => w.startsWith("SIP/2.0")).map((w) => w.split("\r\n")[0]);
+  assert.deepEqual(sent, ["SIP/2.0 100 Trying", "SIP/2.0 180 Ringing", "SIP/2.0 200 OK", "SIP/2.0 487 Request Terminated"]);
+  sock.request("OPTIONS", "o1");
+  assert.equal(sock.written.filter((w) => w.startsWith("SIP/2.0 200 OK")).length, 2, "the next request is answered");
+});
+
 test("alive() is a pure probe and keepalive() writes the CRLF only while alive", async () => {
   const { sock, sip } = await connected();
   assert.equal(sip.alive(), true);

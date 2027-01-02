@@ -275,11 +275,15 @@ async function main() {
   if (stopping) return; // a stop request came while the start waited for the broker
 
   // Doorbell: register each place's channel account and fire an MQTT `event` when the
-  // entrance panel rings it. Only fires when the monitor is set to "remote" (that's when the
-  // panel forwards the call). Harmless if MQTT is absent - it still logs the ring.
+  // entrance panel rings it, with its "… ringing" sensor on until the ring's call is over. Only
+  // fires when the monitor is set to "remote" (that's when the panel forwards the call). Harmless
+  // if MQTT is absent - it still logs the ring.
   if (cfg.doorbell) {
     try {
-      await callme.startDoorbell((r) => bridge?.ringDoorbell(r));
+      await callme.startDoorbell(
+        (r) => bridge?.ringDoorbell(r),
+        (e) => bridge?.ringEnded(e),
+      );
     } catch (e) {
       log.warn(`doorbell setup failed: ${reasonOf(e)}`);
     }

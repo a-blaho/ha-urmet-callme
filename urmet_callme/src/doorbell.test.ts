@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { PlaceData } from "./cloud.js";
-import { DoorbellListeners, type DoorbellRing, type DoorbellSip } from "./doorbell.js";
+import { DoorbellListeners, type DoorbellRing, type DoorbellRingEnd, type DoorbellSip } from "./doorbell.js";
 import { Place } from "./place.js";
 
 // The doorbell listeners on stand-in SIP clients: which accounts are registered, what a ring
@@ -12,6 +12,7 @@ const REALM = "sip.urmet.com";
 /** A stand-in for a listener's SIP client. */
 class FakeSip implements DoorbellSip {
   onInvite?: DoorbellSip["onInvite"];
+  onCallEnd?: DoorbellSip["onCallEnd"];
   connects = 0;
   registers = 0;
   keepalives = 0;
@@ -47,6 +48,10 @@ class FakeSip implements DoorbellSip {
   /** A panel rings this account. */
   ring(from: string, subject?: object, callId = "call-1") {
     this.onInvite?.({ headers: { from, ...(subject ? { subject: JSON.stringify(subject) } : {}) }, callId });
+  }
+  /** A call to this account is over. */
+  end(callId = "call-1", how: DoorbellRingEnd["how"] = "canceled") {
+    this.onCallEnd?.({ callId, how });
   }
 }
 
@@ -112,10 +117,55 @@ test("a ring: the place it rang, who rang, and the calling device the Subject na
       caller: "Main gate (sip:station2@sip.urmet.com)",
       callerId: "mcs",
       callerType: "callingstation_caller",
+      callId: "call-1",
     },
     // No Subject: the ring is still a ring, without the calling device.
-    { placeId: place(1).id, from: "<sip:panel@sip.urmet.com>", caller: "sip:panel@sip.urmet.com", callerId: undefined, callerType: undefined },
+    {
+      placeId: place(1).id,
+      from: "<sip:panel@sip.urmet.com>",
+      caller: "sip:panel@sip.urmet.com",
+      callerId: undefined,
+      callerType: undefined,
+      callId: "call-1",
+    },
   ]);
+});
+
+test("a ring's end: the place and the call it ends, however it ended", async () => {
+  const { bells, made, onRing } = listeners();
+  const ends: DoorbellRingEnd[] = [];
+  await bells.start([place(1), place(2)], onRing, (e) => void ends.push(e));
+  made[1].ring("<sip:panel@sip.urmet.com>", undefined, "c-7");
+  made[1].end("c-7");
+  made[0].end("c-8", "connection closed");
+  assert.deepEqual(ends, [
+    { placeId: place(2).id, callId: "c-7", how: "canceled" },
+    { placeId: place(1).id, callId: "c-8", how: "connection closed" },
+  ]);
+});
+
+test("a ring's end whose handler throws does not take the listener down", async () => {
+  const { bells, made, rings, onRing } = listeners();
+  let ends = 0;
+  await bells.start([place(1)], onRing, () => {
+    ends++;
+    throw new Error("the broker is away");
+  });
+  made[0].end();
+  made[0].ring("<sip:panel@sip.urmet.com>");
+  made[0].end();
+  assert.deepEqual([ends, rings.length], [2, 1]);
+});
+
+test("a listener rebuilt by a maintenance pass tells its ends too", async () => {
+  const { bells, made, onRing } = listeners((sip, nth) => {
+    if (nth === 1) sip.answers = [403];
+  });
+  const ends: DoorbellRingEnd[] = [];
+  await bells.start([place(1)], onRing, (e) => void ends.push(e));
+  await bells.maintain();
+  made[1].end("c-9");
+  assert.deepEqual(ends, [{ placeId: place(1).id, callId: "c-9", how: "canceled" }]);
 });
 
 test("a ring whose handler throws does not take the listener down", async () => {

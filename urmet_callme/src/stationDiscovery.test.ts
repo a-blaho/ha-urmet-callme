@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { DoorbellRing } from "./doorbell.js";
+import type { DoorbellRing, DoorbellRingEnd } from "./doorbell.js";
 import { fitForLog, setLevel } from "./logger.js";
 import type { SipBinding } from "./sipClient.js";
 import type { StationStore } from "./station.js";
@@ -26,6 +26,7 @@ const device = (mac = "001ee00338f8", push = false): SipBinding => ({
 class FakeSip implements StationSip {
   onIntroduction?: StationSip["onIntroduction"];
   onInvite?: StationSip["onInvite"];
+  onCallEnd?: StationSip["onCallEnd"];
   onBindings?: StationSip["onBindings"];
   sent: { to: string; body: Record<string, unknown>; waitReply: boolean }[] = [];
   census: SipBinding[] = [];
@@ -252,6 +253,7 @@ test("a ring on the instance account: the doorbell fires for the place, and the 
       caller: `Gate (sip:${STATION}@${REALM})`,
       callerId: "mcp",
       callerType: "callingstation_caller",
+      callId: "call-1",
     },
   ]);
   assert.equal(p.outgoingUser, STATION);
@@ -295,6 +297,37 @@ test("after a reconnect the new client is tapped like the old one: introductions
   fresh.ring(`<sip:${STATION}@${REALM}>`);
   assert.deepEqual(rings, [p.id]);
   assert.deepEqual(learned, [STATION]);
+});
+
+test("a ring's end on the instance account is told for the place, on a client tapped after a reconnect too", () => {
+  const { d } = discovery();
+  const p = d.synthesize(REALM);
+  const ends: DoorbellRingEnd[] = [];
+  const sip = new FakeSip();
+  d.listenRing(sip, () => {}, (e) => void ends.push(e));
+  sip.onCallEnd!({ callId: "call-1", how: "canceled" });
+  const fresh = new FakeSip(); // the session rebuilt its client
+  d.attach(fresh);
+  fresh.onCallEnd!({ callId: "call-2", how: "connection closed" });
+  assert.deepEqual(ends, [
+    { placeId: p.id, callId: "call-1", how: "canceled" },
+    { placeId: p.id, callId: "call-2", how: "connection closed" },
+  ]);
+  // Without a handler for the ends (the doorbell option is off, or an owner that wants rings only)
+  // the client's own is left alone.
+  const quiet = new FakeSip();
+  const { d: d2 } = discovery();
+  d2.synthesize(REALM);
+  d2.listenRing(quiet, () => {});
+  assert.equal(quiet.onCallEnd, undefined);
+  // A handler that throws does not break the tap.
+  const { d: d3 } = discovery();
+  d3.synthesize(REALM);
+  const loud = new FakeSip();
+  d3.listenRing(loud, () => {}, () => {
+    throw new Error("the broker is away");
+  });
+  assert.doesNotThrow(() => loud.onCallEnd!({ callId: "call-3", how: "ended" }));
 });
 
 test("a ring handler or a station handler that throws does not break the tap", () => {
